@@ -1,5 +1,20 @@
 const $ = (selector) => document.querySelector(selector);
 const DIRECTORY_VIEW_STORAGE_KEY = "cryptobox.directory-view.v1";
+const DIRECTORY_SORT_STORAGE_KEY = "cryptobox.directory-sort.v1";
+const DIRECTORY_SORT_FIELDS = ["name", "modified", "type", "size"];
+const MOBILE_LAYOUT = matchMedia("(max-width: 900px), (max-height: 520px) and (orientation: landscape) and (pointer: coarse)");
+
+function validDirectorySort(sortBy, sortOrder) {
+  return DIRECTORY_SORT_FIELDS.includes(sortBy) && ["asc", "desc"].includes(sortOrder);
+}
+
+function loadDirectorySortPreference() {
+  try {
+    const { sortBy, sortOrder } = JSON.parse(localStorage.getItem(DIRECTORY_SORT_STORAGE_KEY)) || {};
+    if (validDirectorySort(sortBy, sortOrder)) return { directorySortBy: sortBy, directorySortOrder: sortOrder };
+  } catch (_) {}
+  return { directorySortBy: "name", directorySortOrder: "asc" };
+}
 
 function loadDirectoryLayoutPreference() {
   try {
@@ -29,10 +44,10 @@ const state = {
   directoryObserver: null,
   directoryThumbnailObserver: null,
   directoryThumbnailCleanup: [],
-  directorySortBy: "name",
-  directorySortOrder: "asc",
+  ...loadDirectorySortPreference(),
   directoryLayout: loadDirectoryLayoutPreference(),
   directoryReturnScrollTop: 0,
+  directoryReturnScrollLeft: 0,
   directoryReturnFocusId: "",
   viewMode: "empty",
   previewEntry: null,
@@ -41,6 +56,7 @@ const state = {
   previewController: null,
   previewCleanup: null,
   previewRequest: 0,
+  fullscreenTransition: null,
   operationFinishedAt: null,
   drawerOpen: false,
   autoLockDeadlineMs: null,
@@ -87,13 +103,19 @@ function escapeHtml(value) {
   return String(value).replace(/[&<>'"]/g, (char) => ({"&":"&amp;","<":"&lt;",">":"&gt;","'":"&#39;",'"':"&quot;"}[char]));
 }
 
-function clearActivePreview() {
-  state.previewRequest += 1;
+function releasePreviewResources() {
   if (state.previewController) state.previewController.abort();
   if (state.previewCleanup) state.previewCleanup();
   state.previewController = null;
   state.previewCleanup = null;
   setMediaPlaying(false);
+}
+
+function clearActivePreview() {
+  state.previewRequest += 1;
+  if (state.previewNavigating) stopDirectoryLoading();
+  state.previewNavigating = false;
+  releasePreviewResources();
 }
 
 function clearDirectoryThumbnails() {
@@ -142,6 +164,11 @@ function previewMessage(message, symbol = "⇩", kind = "", action = null) {
   target.replaceChildren(box);
 }
 
+function showMediaDecodeError() {
+  releasePreviewResources();
+  previewMessage("浏览器无法解码此文件或媒体编码，可使用下载按钮保存后查看。", "!", "preview-warning");
+}
+
 const FILE_ICONS = {
   directory: '<svg viewBox="0 0 24 24"><path d="M3 6.5h6l2 2h10v9.5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>',
   image: '<svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="8.5" cy="9" r="1.5"/><path d="m5 18 5-5 3 3 2-2 4 4"/></svg>',
@@ -188,15 +215,13 @@ function updateDirectoryLayoutControls() {
 }
 
 function setDirectoryLayout(layout) {
-  if (!new Set(["list", "grid"]).has(layout) || state.directoryLayout === layout) return;
-  state.directoryReturnScrollTop = $("#preview").scrollTop;
+  if (state.viewMode !== "directory" || !["list", "grid"].includes(layout) || state.directoryLayout === layout) return;
+  const target = $("#preview");
+  const scrollTop = target.scrollTop;
   state.directoryLayout = layout;
   try { localStorage.setItem(DIRECTORY_VIEW_STORAGE_KEY, layout); } catch (_) {}
-  updateDirectoryLayoutControls();
-  if (state.viewMode === "directory") {
-    renderDirectoryList();
-    requestAnimationFrame(() => { $("#preview").scrollTop = state.directoryReturnScrollTop; });
-  }
+  renderDirectoryList();
+  target.scrollTop = scrollTop;
 }
 
 function directoryFiles() {
@@ -207,8 +232,7 @@ function updatePreviewNavigationControls() {
   const active = state.viewMode === "file" && Boolean(state.previewEntry);
   const previous = $("#previewPreviousButton");
   const next = $("#previewNextButton");
-  previous.classList.toggle("hidden", !active);
-  next.classList.toggle("hidden", !active);
+  $("#previewNavigation").classList.toggle("hidden", !active);
   if (!active) return;
   const files = directoryFiles();
   const index = files.findIndex((entry) => entry.id === state.previewEntry.id);
@@ -221,23 +245,164 @@ function updateContentControls() {
   const fileMode = state.viewMode === "file";
   $("#contentViewToolbar").classList.toggle("hidden", !directoryMode && !fileMode);
   $("#directoryViewSwitcher").classList.toggle("hidden", !directoryMode);
+  $("#directorySortControls").classList.toggle("hidden", !directoryMode);
   $("#previewCloseButton").classList.toggle("hidden", !fileMode);
+  document.body.classList.toggle("file-preview-open", fileMode);
+  $("#directorySortField").value = state.directorySortBy;
+  $("#directorySortDirection").value = state.directorySortOrder;
   updateDirectoryLayoutControls();
   updatePreviewNavigationControls();
+  updatePreviewFullscreenControls();
 }
 
 function captureDirectoryReturnState(entryId) {
-  state.directoryReturnScrollTop = $("#preview").scrollTop;
+  const target = $("#preview");
+  state.directoryReturnScrollTop = target.scrollTop;
+  state.directoryReturnScrollLeft = target.scrollLeft;
   state.directoryReturnFocusId = entryId;
 }
 
 function restoreDirectoryReturnState() {
   const target = $("#preview");
   target.scrollTop = state.directoryReturnScrollTop;
+  target.scrollLeft = state.directoryReturnScrollLeft;
   if (!state.directoryReturnFocusId) return;
   const item = [...target.querySelectorAll("[data-id]")]
     .find((candidate) => candidate.dataset.id === state.directoryReturnFocusId);
   item?.focus({ preventScroll: true });
+}
+
+function previewIsFullscreen() {
+  const panel = $("#previewPanel");
+  return document.fullscreenElement === panel || panel.classList.contains("viewport-fullscreen");
+}
+
+function updatePreviewFullscreenControls(event) {
+  const active = previewIsFullscreen();
+  if (event && !active) $("#previewToast").classList.add("hidden");
+  const entry = state.previewEntry;
+  const available = entry?.encrypted && ["image", "video"].includes(entry.preview_kind);
+  const button = $("#previewFullscreenButton");
+  const label = active ? "退出全屏" : "全屏";
+  button.classList.toggle("hidden", state.viewMode !== "file" || (!active && !available));
+  button.textContent = label;
+  button.setAttribute("aria-label", label);
+}
+
+function exitPreviewFullscreen() {
+  const panel = $("#previewPanel");
+  if (state.fullscreenTransition) state.fullscreenTransition.cancelled = true;
+  panel.classList.remove("viewport-fullscreen");
+  updatePreviewFullscreenControls();
+  if (document.fullscreenElement === panel) {
+    return document.exitFullscreen().catch(() => {
+      if (state.viewMode === "file" && !state.locking) toast("无法退出全屏预览");
+    });
+  }
+}
+
+async function togglePreviewFullscreen() {
+  if (state.viewMode !== "file" || state.locking) return;
+  if (previewIsFullscreen()) {
+    exitPreviewFullscreen();
+    return;
+  }
+  if (state.fullscreenTransition) return;
+  const panel = $("#previewPanel");
+  const transition = { cancelled: false };
+  state.fullscreenTransition = transition;
+  try {
+    if (document.fullscreenEnabled && panel.requestFullscreen) {
+      await panel.requestFullscreen();
+      if (transition.cancelled && document.fullscreenElement === panel) {
+        await document.exitFullscreen();
+      }
+    } else {
+      panel.classList.add("viewport-fullscreen");
+    }
+  } catch (_) {
+    if (!transition.cancelled) panel.classList.add("viewport-fullscreen");
+  } finally {
+    state.fullscreenTransition = null;
+    updatePreviewFullscreenControls();
+  }
+}
+
+function formatPlaybackTime(seconds) {
+  if (!Number.isFinite(seconds)) return "0:00";
+  const total = Math.max(0, Math.floor(seconds));
+  const hours = Math.floor(total / 3600);
+  const minutes = Math.floor((total % 3600) / 60);
+  const remainder = String(total % 60).padStart(2, "0");
+  return hours ? `${hours}:${String(minutes).padStart(2, "0")}:${remainder}` : `${minutes}:${remainder}`;
+}
+
+function createVideoControls(video, signal) {
+  const controls = document.createElement("div");
+  controls.className = "video-controls";
+  controls.innerHTML = `
+    <button type="button" data-play aria-label="播放" disabled>▶</button>
+    <div class="video-progress">
+      <input type="range" aria-label="播放进度" min="0" max="0" value="0" step="0.1" disabled>
+      <span aria-hidden="true" data-time>0:00 / 0:00</span>
+    </div>
+    <button type="button" data-mute aria-label="静音" aria-pressed="false">静音</button>
+    <input class="video-volume" type="range" aria-label="音量" min="0" max="1" value="1" step="0.05">
+    <select aria-label="播放倍速">
+      <option value="0.5">0.5×</option><option value="0.75">0.75×</option>
+      <option value="1" selected>1×</option><option value="1.25">1.25×</option>
+      <option value="1.5">1.5×</option><option value="2">2×</option>
+    </select>`;
+  const play = controls.querySelector("[data-play]");
+  const mute = controls.querySelector("[data-mute]");
+  const progress = controls.querySelector(".video-progress input");
+  const volume = controls.querySelector(".video-volume");
+  const time = controls.querySelector("[data-time]");
+  const speed = controls.querySelector("select");
+
+  const updatePlayback = () => {
+    const playing = !video.paused && !video.ended;
+    play.disabled = video.readyState < HTMLMediaElement.HAVE_METADATA;
+    play.textContent = playing ? "❚❚" : "▶";
+    play.setAttribute("aria-label", playing ? "暂停" : "播放");
+  };
+  const updateProgress = () => {
+    const duration = Number.isFinite(video.duration) ? video.duration : 0;
+    const elapsed = formatPlaybackTime(video.currentTime);
+    const total = formatPlaybackTime(duration);
+    progress.disabled = duration <= 0;
+    progress.max = String(duration);
+    progress.value = String(video.currentTime);
+    progress.setAttribute("aria-valuetext", `${elapsed} / ${total}`);
+    time.textContent = `${elapsed} / ${total}`;
+  };
+  for (const event of ["loadedmetadata", "play", "pause", "ended"]) {
+    video.addEventListener(event, updatePlayback, { signal });
+  }
+  for (const event of ["loadedmetadata", "durationchange", "timeupdate", "seeking", "ended"]) {
+    video.addEventListener(event, updateProgress, { signal });
+  }
+  video.addEventListener("volumechange", () => {
+    mute.textContent = video.muted ? "取消静音" : "静音";
+    mute.setAttribute("aria-label", mute.textContent);
+    mute.setAttribute("aria-pressed", String(video.muted));
+    volume.value = String(video.volume);
+  }, { signal });
+  video.addEventListener("ratechange", () => { speed.value = String(video.playbackRate); }, { signal });
+  play.addEventListener("click", () => {
+    if (!video.paused) video.pause();
+    else video.play().catch(() => {
+      if (!signal.aborted && !video.error) toast("无法播放此视频");
+    });
+  }, { signal });
+  mute.addEventListener("click", () => { video.muted = !video.muted; }, { signal });
+  volume.addEventListener("input", () => { video.volume = volume.valueAsNumber; }, { signal });
+  speed.addEventListener("change", () => { video.playbackRate = Number(speed.value); }, { signal });
+  progress.addEventListener("input", () => {
+    video.currentTime = progress.valueAsNumber;
+    updateProgress();
+  }, { signal });
+  return controls;
 }
 
 function showMediaPreview(entry, kind) {
@@ -250,144 +415,212 @@ function showMediaPreview(entry, kind) {
     <button type="button" data-action="out" aria-label="缩小">−</button>
     <button type="button" data-action="in" aria-label="放大">＋</button>
     <button type="button" data-action="fit">适应窗口</button>
-    <button type="button" data-action="actual">100%</button>
-    <span class="zoom-label" aria-live="polite">100%</span>
-    <button type="button" data-action="fullscreen">全屏</button>`;
+    <button type="button" data-action="actual" aria-label="原始大小">100%</button>
+    <span class="zoom-label" aria-live="polite">100%</span>`;
   const stage = document.createElement("div");
   stage.className = "media-stage";
-  const media = document.createElement(kind === "image" ? "img" : "video");
+  const isVideo = kind === "video";
+  const media = document.createElement(isVideo ? "video" : "img");
   media.className = "zoom-media";
-  media.alt = kind === "image" ? entry.name : "";
   media.draggable = false;
-  if (kind === "video") {
-    media.controls = true;
-    media.preload = "metadata";
-    media.setAttribute("playsinline", "");
-  }
+  const listeners = new AbortController();
+  const { signal } = listeners;
+  const holdHint = document.createElement("span");
+  holdHint.className = "hold-speed-hint hidden";
+  holdHint.textContent = "2× 播放中";
   stage.appendChild(media);
   shell.append(toolbar, stage);
+  if (isVideo) {
+    media.preload = "metadata";
+    media.playsInline = true;
+    media.setAttribute("aria-label", entry.name);
+    holdHint.setAttribute("role", "status");
+    stage.appendChild(holdHint);
+    shell.appendChild(createVideoControls(media, signal));
+  } else media.alt = entry.name;
   target.replaceChildren(shell);
 
-  let naturalWidth = 1, naturalHeight = 1, scale = 1, fitScale = 1, panX = 0, panY = 0;
+  let naturalWidth = 0, naturalHeight = 0, scale = 1, fitScale = 1, panX = 0, panY = 0;
   const pointers = new Map();
-  let dragStart = null, pinchStart = null, resizeObserver = null;
+  let dragStart = null, pinchStart = null, holdTimer = null, previousRate = null;
   const label = toolbar.querySelector(".zoom-label");
+  const canPan = () => scale > fitScale + 0.001;
+  const atFit = () => Math.abs(scale - fitScale) < 0.001;
+  const zoomScale = (value) => clamp(value, Math.min(fitScale, ZOOM_MIN), ZOOM_MAX);
 
   const applyTransform = () => {
-    scale = clamp(scale, ZOOM_MIN, ZOOM_MAX);
     media.style.transform = `translate(-50%, -50%) translate(${panX}px, ${panY}px) scale(${scale})`;
     label.textContent = `${Math.round(scale * 100)}%`;
-    stage.classList.toggle("can-pan", scale > fitScale + 0.001);
+    stage.classList.toggle("can-pan", canPan());
   };
-  const fit = () => {
-    const rect = stage.getBoundingClientRect();
-    if (!rect.width || !rect.height || !naturalWidth || !naturalHeight) return;
-    fitScale = clamp(Math.min((rect.width - 24) / naturalWidth, (rect.height - 24) / naturalHeight, 1), ZOOM_MIN, ZOOM_MAX);
-    scale = fitScale;
-    panX = panY = 0;
+  const updateFit = (resetZoom) => {
+    const { width, height } = stage.getBoundingClientRect();
+    if (!width || !height || !naturalWidth || !naturalHeight) return;
+    fitScale = clamp(Math.min((width - 8) / naturalWidth, (height - 8) / naturalHeight), 0.001, 1);
+    if (resetZoom) {
+      scale = fitScale;
+      panX = panY = 0;
+    }
     applyTransform();
   };
   const zoomBy = (factor) => {
-    scale = clamp(scale * factor, ZOOM_MIN, ZOOM_MAX);
-    if (scale <= fitScale) panX = panY = 0;
+    scale = zoomScale(scale * factor);
+    if (!canPan()) panX = panY = 0;
     applyTransform();
   };
   const ready = () => {
-    naturalWidth = kind === "image" ? media.naturalWidth : media.videoWidth;
-    naturalHeight = kind === "image" ? media.naturalHeight : media.videoHeight;
-    fit();
+    naturalWidth = isVideo ? media.videoWidth : media.naturalWidth;
+    naturalHeight = isVideo ? media.videoHeight : media.naturalHeight;
+    updateFit(true);
+  };
+  const stopHold = () => {
+    clearTimeout(holdTimer);
+    holdTimer = null;
+    if (previousRate === null) return;
+    media.playbackRate = previousRate;
+    previousRate = null;
+    holdHint.classList.add("hidden");
+  };
+  const cancelGesture = () => {
+    stopHold();
+    const captured = [...pointers.keys()];
+    pointers.clear();
+    dragStart = pinchStart = null;
+    for (const pointerId of captured) {
+      if (stage.hasPointerCapture(pointerId)) stage.releasePointerCapture(pointerId);
+    }
   };
 
-  media.addEventListener(kind === "image" ? "load" : "loadedmetadata", ready, { once: true });
-  media.addEventListener("error", () => previewMessage("浏览器无法解码此文件或媒体编码，可使用下载按钮保存后查看。", "!", "preview-warning"), { once: true });
-  if (kind === "video") {
-    media.addEventListener("play", () => setMediaPlaying(true));
-    media.addEventListener("timeupdate", recordActivity);
-    for (const event of ["pause", "ended", "error", "emptied"]) media.addEventListener(event, () => setMediaPlaying(false));
+  media.addEventListener(isVideo ? "loadedmetadata" : "load", ready, { once: true, signal });
+  media.addEventListener("error", showMediaDecodeError, { once: true, signal });
+  if (isVideo) {
+    media.addEventListener("play", () => setMediaPlaying(true), { signal });
+    media.addEventListener("timeupdate", recordActivity, { signal });
+    for (const event of ["pause", "ended", "emptied"]) {
+      media.addEventListener(event, () => {
+        stopHold();
+        setMediaPlaying(false);
+      }, { signal });
+    }
   }
 
-  toolbar.addEventListener("click", async (event) => {
+  toolbar.addEventListener("click", (event) => {
     const action = event.target.closest("button")?.dataset.action;
     if (action === "out") zoomBy(0.8);
     if (action === "in") zoomBy(1.25);
-    if (action === "fit") fit();
+    if (action === "fit") updateFit(true);
     if (action === "actual") { scale = 1; panX = panY = 0; applyTransform(); }
-    if (action === "fullscreen") {
-      try {
-        if (document.fullscreenElement === shell) await document.exitFullscreen();
-        else if (shell.requestFullscreen) await shell.requestFullscreen();
-        else toast("当前浏览器不支持全屏预览");
-      } catch (_) { toast("无法进入全屏预览"); }
-    }
-  });
+  }, { signal });
   stage.addEventListener("wheel", (event) => {
     event.preventDefault();
     zoomBy(event.deltaY < 0 ? 1.12 : 1 / 1.12);
-  }, { passive: false });
+  }, { passive: false, signal });
+
   stage.addEventListener("pointerdown", (event) => {
-    if (kind === "video" && event.target === media) {
-      const mediaRect = media.getBoundingClientRect();
-      if (event.clientY >= mediaRect.bottom - 58) return;
+    if (event.button !== 0 || (pointers.size && event.pointerType !== "touch")) return;
+    const { pointerId, clientX: x, clientY: y } = event;
+    pointers.set(pointerId, { x, y });
+    stage.setPointerCapture(pointerId);
+    if (pointers.size === 1) {
+      const touch = event.pointerType === "touch";
+      dragStart = { x, y, panX, panY, pan: canPan(), swipe: touch && atFit() && MOBILE_LAYOUT.matches, held: false };
+      if (touch && isVideo && event.target === media && !media.paused && !media.ended) {
+        holdTimer = setTimeout(() => {
+          holdTimer = null;
+          if (media.paused || media.ended) return;
+          dragStart.held = true;
+          previousRate = media.playbackRate;
+          media.playbackRate = 2;
+          holdHint.classList.remove("hidden");
+        }, 500);
+      }
+    } else {
+      const held = dragStart?.held;
+      stopHold();
+      dragStart = null;
+      if (pointers.size === 2 && !held) {
+        const [a, b] = [...pointers.values()];
+        pinchStart = { distance: Math.hypot(a.x - b.x, a.y - b.y), scale };
+      } else pinchStart = null;
     }
-    pointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
-    stage.setPointerCapture(event.pointerId);
-    if (pointers.size === 1) dragStart = { x: event.clientX, y: event.clientY, panX, panY };
-    if (pointers.size === 2) {
-      const [a, b] = [...pointers.values()];
-      pinchStart = { distance: Math.hypot(a.x - b.x, a.y - b.y), scale };
-    }
-  });
+  }, { signal });
   stage.addEventListener("pointermove", (event) => {
     if (!pointers.has(event.pointerId)) return;
     pointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
     if (pointers.size === 2 && pinchStart) {
       const [a, b] = [...pointers.values()];
-      scale = clamp(pinchStart.scale * Math.hypot(a.x - b.x, a.y - b.y) / Math.max(1, pinchStart.distance), ZOOM_MIN, ZOOM_MAX);
+      scale = zoomScale(pinchStart.scale * Math.hypot(a.x - b.x, a.y - b.y) / Math.max(1, pinchStart.distance));
+      if (!canPan()) panX = panY = 0;
       applyTransform();
-    } else if (pointers.size === 1 && dragStart && scale > fitScale) {
-      panX = dragStart.panX + event.clientX - dragStart.x;
-      panY = dragStart.panY + event.clientY - dragStart.y;
-      applyTransform();
+    } else if (pointers.size === 1 && dragStart && !dragStart.held) {
+      const dx = event.clientX - dragStart.x;
+      const dy = event.clientY - dragStart.y;
+      if (Math.hypot(dx, dy) > 12) stopHold();
+      if (dragStart.pan && holdTimer === null) {
+        panX = dragStart.panX + dx;
+        panY = dragStart.panY + dy;
+        applyTransform();
+      }
     }
-  });
-  const releasePointer = (event) => {
-    pointers.delete(event.pointerId);
-    if (pointers.size < 2) pinchStart = null;
-    if (pointers.size === 0) dragStart = null;
-  };
-  stage.addEventListener("pointerup", releasePointer);
-  stage.addEventListener("pointercancel", releasePointer);
-  const fullscreenChange = () => { if (!document.fullscreenElement) requestAnimationFrame(fit); };
-  document.addEventListener("fullscreenchange", fullscreenChange);
-  resizeObserver = new ResizeObserver(() => { if (Math.abs(scale - fitScale) < 0.001) fit(); });
+  }, { signal });
+  stage.addEventListener("pointerup", (event) => {
+    if (!pointers.delete(event.pointerId)) return;
+    const start = dragStart;
+    dragStart = pinchStart = null;
+    stopHold();
+    if (start?.swipe && !start.held && atFit()) {
+      const dx = event.clientX - start.x;
+      const dy = event.clientY - start.y;
+      if (Math.abs(dx) >= 56 && Math.abs(dx) > Math.abs(dy) * 1.5) navigatePreview(dx < 0 ? 1 : -1);
+    }
+  }, { signal });
+  for (const eventName of ["pointercancel", "lostpointercapture"]) {
+    stage.addEventListener(eventName, (event) => {
+      if (pointers.has(event.pointerId)) cancelGesture();
+    }, { signal });
+  }
+  window.addEventListener("pointerdown", (event) => {
+    if (event.pointerType === "touch" && pointers.size && !stage.contains(event.target)) cancelGesture();
+  }, { capture: true, signal });
+  window.addEventListener("blur", cancelGesture, { signal });
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) cancelGesture();
+  }, { signal });
+  stage.addEventListener("contextmenu", (event) => {
+    if (event.pointerType === "touch" || (MOBILE_LAYOUT.matches && pointers.size)) event.preventDefault();
+  }, { signal });
+
+  const resizeObserver = new ResizeObserver(() => updateFit(atFit()));
   resizeObserver.observe(stage);
-  media.src = contentUrl(entry);
   state.previewCleanup = () => {
-    setMediaPlaying(false);
-    resizeObserver?.disconnect();
-    document.removeEventListener("fullscreenchange", fullscreenChange);
+    cancelGesture();
+    listeners.abort();
+    resizeObserver.disconnect();
     media.pause?.();
     media.removeAttribute("src");
     media.load?.();
   };
+  media.src = contentUrl(entry);
 }
 
 function showNativePreview(entry, kind) {
   if (["image", "video"].includes(kind)) return showMediaPreview(entry, kind);
   const target = $("#preview");
   const node = document.createElement(kind === "audio" ? "audio" : "iframe");
+  const listeners = new AbortController();
+  const { signal } = listeners;
   if (kind === "audio") {
     node.controls = true;
     node.preload = "metadata";
-    node.addEventListener("play", () => setMediaPlaying(true));
-    node.addEventListener("timeupdate", recordActivity);
-    for (const event of ["pause", "ended", "error", "emptied"]) node.addEventListener(event, () => setMediaPlaying(false));
+    node.addEventListener("play", () => setMediaPlaying(true), { signal });
+    node.addEventListener("timeupdate", recordActivity, { signal });
+    for (const event of ["pause", "ended", "emptied"]) node.addEventListener(event, () => setMediaPlaying(false), { signal });
   } else node.title = entry.name;
-  node.addEventListener("error", () => previewMessage("浏览器无法解码此文件或媒体编码，可使用下载按钮保存后查看。", "!", "preview-warning"), { once: true });
+  node.addEventListener("error", showMediaDecodeError, { once: true, signal });
   node.src = contentUrl(entry);
   target.replaceChildren(node);
   state.previewCleanup = () => {
-    setMediaPlaying(false);
+    listeners.abort();
     if (kind === "audio") { node.pause(); node.removeAttribute("src"); node.load(); }
     else node.src = "about:blank";
   };
@@ -404,12 +637,20 @@ function createSandboxFrame(requestId, errorPrefix = "无法预览") {
   const ready = new Promise((resolve, reject) => { readyResolve = resolve; readyReject = reject; });
   const timeout = setTimeout(() => readyReject(new Error("安全预览器加载超时")), 20000);
   const onMessage = (event) => {
-    if (event.source !== frame.contentWindow) return;
+    if (requestId !== state.previewRequest || event.source !== frame.contentWindow) return;
     if (event.data?.type === "cryptobox-preview-ready") { clearTimeout(timeout); readyResolve(); }
-    else if (event.data?.requestId === requestId && event.data?.type === "cryptobox-preview-error") previewMessage(`${errorPrefix}：${event.data.message || "文件解析失败"}`, "!", "preview-warning");
+    else if (event.data?.requestId === requestId && event.data?.type === "cryptobox-preview-error") {
+      releasePreviewResources();
+      previewMessage(`${errorPrefix}：${event.data.message || "文件解析失败"}`, "!", "preview-warning");
+    }
   };
   window.addEventListener("message", onMessage);
-  state.previewCleanup = () => { clearTimeout(timeout); window.removeEventListener("message", onMessage); frame.src = "about:blank"; };
+  state.previewCleanup = () => {
+    clearTimeout(timeout);
+    readyReject(new DOMException("预览已关闭", "AbortError"));
+    window.removeEventListener("message", onMessage);
+    frame.src = "about:blank";
+  };
   target.replaceChildren(frame);
   return { frame, ready };
 }
@@ -440,6 +681,7 @@ async function showSandboxPreview(entry, kind, requestId, errorPrefix = "无法�
     }, "*", [buffer]);
   } catch (error) {
     if (error.name === "AbortError" || requestId !== state.previewRequest) return;
+    releasePreviewResources();
     previewMessage(`${errorPrefix}：${error.message}`, "!", "preview-warning");
   }
 }
@@ -463,7 +705,9 @@ async function api(url, options = {}) {
 
 let toastTimer;
 function toast(message) {
-  const node = $("#toast");
+  const node = document.fullscreenElement === $("#previewPanel") ? $("#previewToast") : $("#toast");
+  $("#toast").classList.add("hidden");
+  $("#previewToast").classList.add("hidden");
   node.textContent = message;
   node.classList.remove("hidden");
   clearTimeout(toastTimer);
@@ -591,6 +835,7 @@ function showInitializationRequired() {
 }
 
 function showUnlock() {
+  if (state.viewMode !== "empty") resetWorkspace();
   stopStatusPolling();
   hideAutoLockCountdown();
   closeDrawer();
@@ -860,8 +1105,10 @@ function finishDirectoryRender(target, shell) {
   target.replaceChildren(shell);
 
   if (state.directoryHasMore && !state.directoryLoading && !state.directoryError) {
-    state.directoryObserver = new IntersectionObserver((entries) => {
-      if (entries.some((entry) => entry.isIntersecting)) loadDirectoryEntries(true);
+    state.directoryObserver = new IntersectionObserver((entries, observer) => {
+      if (observer === state.directoryObserver && state.viewMode === "directory" && entries.some((entry) => entry.isIntersecting)) {
+        loadDirectoryEntries(true);
+      }
     }, { root: target, rootMargin: "240px 0px" });
     state.directoryObserver.observe(sentinel);
   }
@@ -880,7 +1127,7 @@ function renderDirectoryTable() {
   const header = document.createElement("div");
   header.className = "directory-list-header";
   header.setAttribute("role", "row");
-  for (const column of ["name", "modified", "type", "size"]) {
+  for (const column of DIRECTORY_SORT_FIELDS) {
     const cell = document.createElement("div");
     cell.className = `directory-column directory-column-${column}`;
     cell.setAttribute("role", "columnheader");
@@ -1044,19 +1291,26 @@ function renderDirectoryGrid() {
 }
 
 function renderDirectoryList() {
+  const target = $("#preview");
+  const activeItem = target.contains(document.activeElement) ? document.activeElement.dataset.id : null;
   if (state.directoryLayout === "grid") renderDirectoryGrid();
   else renderDirectoryTable();
+  if (activeItem) {
+    const item = [...target.querySelectorAll("[data-id]")].find((candidate) => candidate.dataset.id === activeItem);
+    item?.focus({ preventScroll: true });
+  }
   updateContentControls();
 }
 
 async function loadDirectoryEntries(append = false) {
-  if (state.directoryLoading) return;
+  if (append && state.directoryLoading) return;
   if (!append) {
     stopDirectoryLoading();
     state.directoryEntries = [];
     state.directoryOffset = 0;
     state.directoryHasMore = false;
     state.directoryTotal = 0;
+    $("#preview").scrollTo(0, 0);
   } else if (state.directoryObserver) {
     state.directoryObserver.disconnect();
     state.directoryObserver = null;
@@ -1099,13 +1353,18 @@ async function loadDirectoryEntries(append = false) {
   }
 }
 
-async function changeDirectorySort(sortBy) {
-  if (state.directorySortBy === sortBy) state.directorySortOrder = state.directorySortOrder === "asc" ? "desc" : "asc";
-  else { state.directorySortBy = sortBy; state.directorySortOrder = "asc"; }
+async function changeDirectorySort(sortBy, sortOrder = state.directorySortBy === sortBy && state.directorySortOrder === "asc" ? "desc" : "asc") {
+  if (state.viewMode !== "directory" || !validDirectorySort(sortBy, sortOrder)) return;
+  if (sortBy === state.directorySortBy && sortOrder === state.directorySortOrder) return;
+  state.directorySortBy = sortBy;
+  state.directorySortOrder = sortOrder;
+  try { localStorage.setItem(DIRECTORY_SORT_STORAGE_KEY, JSON.stringify({ sortBy, sortOrder })); } catch (_) {}
   await loadDirectoryEntries(false);
 }
 
 async function selectDirectory(id) {
+  if (state.locking) return;
+  exitPreviewFullscreen();
   clearActivePreview();
   clearDirectoryThumbnails();
   stopDirectoryLoading();
@@ -1115,6 +1374,7 @@ async function selectDirectory(id) {
   state.selectedDirectory = id;
   state.viewMode = "directory";
   state.directoryReturnScrollTop = 0;
+  state.directoryReturnScrollLeft = 0;
   state.directoryReturnFocusId = "";
   $("#downloadButton").disabled = true;
   $("#previewTitle").textContent = directoryDisplayName(id);
@@ -1175,6 +1435,7 @@ async function refreshTreePreservingExpansion() {
     node.expanded = expanded.includes(id);
     await fetchTreeNode(refreshed, id);
   }
+  if (state.locking || !state.status?.unlocked || state.treeNodes !== previousNodes) return;
   const failedNode = [...refreshed.values()].find((node) => node.error);
   if (failedNode) {
     toast(`文件列表刷新失败：${failedNode.error}`);
@@ -1194,13 +1455,15 @@ async function refreshTreePreservingExpansion() {
   } else if (state.viewMode === "directory") {
     await loadDirectoryEntries(false);
   } else if (state.previewEntry) {
+    const requestId = state.previewRequest;
     try {
       const response = await fetch(contentUrl(state.previewEntry), { method: "HEAD", credentials: "same-origin" });
-      if (!response.ok) {
+      if (!response.ok && requestId === state.previewRequest) {
         toast("此前选择的文件已不存在或已发生变化。");
         await selectDirectory(state.selectedDirectory);
       }
     } catch (_) {
+      if (requestId !== state.previewRequest) return;
       toast("无法确认当前预览文件状态，文件列表已刷新。");
       await selectDirectory(state.selectedDirectory);
     }
@@ -1210,17 +1473,20 @@ async function refreshTreePreservingExpansion() {
 }
 
 async function previewFile(entry) {
+  if (state.locking) return;
+  const fromList = state.viewMode === "directory";
   clearActivePreview();
   clearDirectoryThumbnails();
   stopDirectoryLoading();
   state.viewMode = "file";
   state.previewEntry = entry;
-  state.directoryReturnFocusId = entry.id;
   state.selected = entry.encrypted ? entry : null;
   $("#previewTitle").textContent = entry.name;
   $("#downloadButton").disabled = !entry.encrypted;
   $("#preview").classList.remove("empty", "directory-mode");
+  $("#preview").scrollTo(0, 0);
   updateContentControls();
+  if (fromList) $("#previewCloseButton").focus({ preventScroll: true });
   renderTree();
   if (!entry.encrypted) {
     previewMessage("此文件尚未加密或加密未成功，完成重新扫描前不能预览或下载。", "!", "preview-warning");
@@ -1245,6 +1511,7 @@ async function previewFile(entry) {
 
 function closeFilePreview() {
   if (state.viewMode !== "file") return;
+  const fullscreenExit = exitPreviewFullscreen();
   clearActivePreview();
   state.selected = null;
   state.previewEntry = null;
@@ -1253,12 +1520,18 @@ function closeFilePreview() {
   $("#downloadButton").disabled = true;
   $("#previewTitle").textContent = directoryDisplayName(state.selectedDirectory);
   renderDirectoryList();
-  updateContentControls();
-  requestAnimationFrame(restoreDirectoryReturnState);
+  restoreDirectoryReturnState();
+  if (fullscreenExit) {
+    const requestId = state.previewRequest;
+    fullscreenExit.then(() => {
+      if (state.viewMode === "directory" && state.previewRequest === requestId) restoreDirectoryReturnState();
+    });
+  }
 }
 
 async function navigatePreview(direction) {
-  if (state.viewMode !== "file" || !state.previewEntry || state.previewNavigating) return;
+  if (state.viewMode !== "file" || !state.previewEntry || state.previewNavigating || state.locking) return;
+  const requestId = state.previewRequest;
   const currentId = state.previewEntry.id;
   const findTarget = () => {
     const files = directoryFiles();
@@ -1272,6 +1545,7 @@ async function navigatePreview(direction) {
     while (!target && state.directoryHasMore) {
       const previousOffset = state.directoryOffset;
       await loadDirectoryEntries(true);
+      if (requestId !== state.previewRequest) return;
       if (state.directoryError) break;
       if (state.directoryOffset === previousOffset) break;
       target = findTarget();
@@ -1287,6 +1561,7 @@ async function navigatePreview(direction) {
 }
 
 function resetWorkspace() {
+  exitPreviewFullscreen();
   clearActivePreview();
   clearDirectoryThumbnails();
   stopDirectoryLoading();
@@ -1294,13 +1569,14 @@ function resetWorkspace() {
   state.previewEntry = null;
   state.previewNavigating = false;
   state.selectedDirectory = "";
-  state.treeNodes.clear();
+  state.treeNodes = new Map();
   state.directoryEntries = [];
   state.directoryOffset = 0;
   state.directoryHasMore = false;
   state.directoryTotal = 0;
   state.directoryError = "";
   state.directoryReturnScrollTop = 0;
+  state.directoryReturnScrollLeft = 0;
   state.directoryReturnFocusId = "";
   state.viewMode = "empty";
   state.operationFinishedAt = null;
@@ -1383,11 +1659,13 @@ async function lockVault(automatic = false) {
   updateAutoLockCountdown();
   closeDrawer();
   closeSettings();
+  const fullscreenExit = exitPreviewFullscreen();
   clearActivePreview();
   setStatusPill("正在安全锁定");
   renderOperation(state.status.operation || {});
   try {
     await api("/api/lock", { method: "POST" });
+    await fullscreenExit;
     resetWorkspace();
     state.status.unlocked = false;
     if (automatic) state.lockReason = `已因连续 ${state.settings.auto_lock_minutes} 分钟无操作而自动锁定。`;
@@ -1396,7 +1674,7 @@ async function lockVault(automatic = false) {
 }
 
 function openDrawer() {
-  if (matchMedia("(max-width: 900px)").matches) {
+  if (MOBILE_LAYOUT.matches) {
     state.drawerOpen = true;
     $("#sidebar").classList.add("open");
     $("#drawerScrim").classList.remove("hidden");
@@ -1413,7 +1691,7 @@ function closeDrawer() {
   document.body.classList.remove("drawer-open");
 }
 
-function closeDrawerOnMobile() { if (matchMedia("(max-width: 900px)").matches) closeDrawer(); }
+function closeDrawerOnMobile() { if (MOBILE_LAYOUT.matches) closeDrawer(); }
 
 function openSettings() {
   if (!state.status?.unlocked || state.locking) return;
@@ -1485,9 +1763,13 @@ $("#shutdownButton").addEventListener("click", async () => {
 $("#downloadButton").addEventListener("click", () => { if (state.selected) window.location.href = `/api/download/${encodeURIComponent(state.selected.id)}`; });
 $("#listViewButton").addEventListener("click", () => setDirectoryLayout("list"));
 $("#gridViewButton").addEventListener("click", () => setDirectoryLayout("grid"));
+$("#directorySortField").addEventListener("change", (event) => changeDirectorySort(event.target.value, state.directorySortOrder));
+$("#directorySortDirection").addEventListener("change", (event) => changeDirectorySort(state.directorySortBy, event.target.value));
 $("#previewCloseButton").addEventListener("click", closeFilePreview);
 $("#previewPreviousButton").addEventListener("click", () => navigatePreview(-1));
 $("#previewNextButton").addEventListener("click", () => navigatePreview(1));
+$("#previewFullscreenButton").addEventListener("click", togglePreviewFullscreen);
+document.addEventListener("fullscreenchange", updatePreviewFullscreenControls);
 $("#exportFolderButton").addEventListener("click", async () => {
   try {
     const result = await api("/api/export-ticket", { method: "POST", body: { ids: [state.selectedDirectory] } });
@@ -1535,7 +1817,9 @@ $("#drawerCloseButton").addEventListener("click", closeDrawer);
 $("#drawerScrim").addEventListener("click", closeDrawer);
 document.addEventListener("keydown", (event) => {
   if (event.key !== "Escape") return;
-  if (!$("#modalBackdrop").classList.contains("hidden")) closeSettings();
+  if (event.repeat) return;
+  if (previewIsFullscreen() || state.fullscreenTransition) exitPreviewFullscreen();
+  else if (!$("#modalBackdrop").classList.contains("hidden")) closeSettings();
   else if (state.drawerOpen) closeDrawer();
   else closeFilePreview();
 });
