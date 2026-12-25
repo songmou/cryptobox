@@ -34,6 +34,8 @@ const state = {
   selectedDirectory: "",
   treeNodes: new Map(),
   directoryEntries: [],
+  directoryBreadcrumbs: [],
+  directoryQuery: "",
   directoryOffset: 0,
   directoryHasMore: false,
   directoryTotal: 0,
@@ -51,7 +53,8 @@ const state = {
   directoryReturnFocusId: "",
   viewMode: "empty",
   previewEntry: null,
-  previewNavigating: false,
+  previewNeighbors: null,
+  previewNeighborController: null,
   poll: null,
   previewController: null,
   previewCleanup: null,
@@ -113,8 +116,9 @@ function releasePreviewResources() {
 
 function clearActivePreview() {
   state.previewRequest += 1;
-  if (state.previewNavigating) stopDirectoryLoading();
-  state.previewNavigating = false;
+  state.previewNeighborController?.abort();
+  state.previewNeighborController = null;
+  state.previewNeighbors = null;
   releasePreviewResources();
 }
 
@@ -224,26 +228,19 @@ function setDirectoryLayout(layout) {
   target.scrollTop = scrollTop;
 }
 
-function directoryFiles() {
-  return state.directoryEntries.filter((entry) => entry.kind === "file");
-}
-
 function updatePreviewNavigationControls() {
   const active = state.viewMode === "file" && Boolean(state.previewEntry);
-  const previous = $("#previewPreviousButton");
-  const next = $("#previewNextButton");
-  $("#previewNavigation").classList.toggle("hidden", !active);
-  if (!active) return;
-  const files = directoryFiles();
-  const index = files.findIndex((entry) => entry.id === state.previewEntry.id);
-  previous.disabled = state.previewNavigating || index <= 0;
-  next.disabled = state.previewNavigating || index < 0 || (index >= files.length - 1 && !state.directoryHasMore);
+  const unavailable = !active || Boolean(state.previewNeighborController);
+  $("#previewPreviousButton").disabled = unavailable || state.previewNeighbors?.previous === null;
+  $("#previewNextButton").disabled = unavailable || state.previewNeighbors?.next === null;
 }
 
 function updateContentControls() {
   const directoryMode = state.viewMode === "directory";
   const fileMode = state.viewMode === "file";
   $("#contentViewToolbar").classList.toggle("hidden", !directoryMode && !fileMode);
+  $("#directoryNavigation").classList.toggle("hidden", !directoryMode);
+  $("#directorySearch").classList.toggle("hidden", !directoryMode);
   $("#directoryViewSwitcher").classList.toggle("hidden", !directoryMode);
   $("#directorySortControls").classList.toggle("hidden", !directoryMode);
   $("#previewCloseButton").classList.toggle("hidden", !fileMode);
@@ -269,7 +266,7 @@ function restoreDirectoryReturnState() {
   if (!state.directoryReturnFocusId) return;
   const item = [...target.querySelectorAll("[data-id]")]
     .find((candidate) => candidate.dataset.id === state.directoryReturnFocusId);
-  item?.focus({ preventScroll: true });
+  (item || $("#directorySearchInput")).focus({ preventScroll: true });
 }
 
 function previewIsFullscreen() {
@@ -1044,7 +1041,52 @@ async function toggleDirectory(id, force = null) {
 
 function directoryDisplayName(id) {
   if (!id) return "根目录";
+  const breadcrumb = state.directoryBreadcrumbs.find((entry) => entry.id === id);
+  if (breadcrumb) return breadcrumb.name;
   return state.treeNodes.get(id)?.name || findTreeEntry(state.treeNodes, id, "directory")?.entry.name || "文件夹";
+}
+
+function renderDirectoryBreadcrumbs() {
+  const container = $("#directoryBreadcrumbs");
+  const crumbs = state.directoryBreadcrumbs.length ? state.directoryBreadcrumbs : [{ id: "", name: "根目录" }];
+  $("#directoryUpButton").disabled = crumbs.length < 2;
+  container.replaceChildren(...crumbs.map((crumb, index) => {
+    const item = document.createElement("li");
+    if (index > 0) {
+      const separator = document.createElement("span");
+      separator.className = "breadcrumb-separator";
+      separator.setAttribute("aria-hidden", "true");
+      separator.textContent = "›";
+      item.appendChild(separator);
+    }
+    const current = crumb.id === state.selectedDirectory;
+    const label = document.createElement(current ? "span" : "button");
+    label.textContent = crumb.name;
+    label.title = crumb.name;
+    if (current) label.setAttribute("aria-current", "page");
+    else {
+      label.type = "button";
+      label.addEventListener("click", () => selectDirectory(crumb.id));
+    }
+    item.appendChild(label);
+    return item;
+  }));
+  container.scrollLeft = container.scrollWidth;
+}
+
+function resetDirectorySearch() {
+  state.directoryQuery = "";
+  $("#directorySearchInput").value = "";
+  $("#directorySearchClear").classList.add("hidden");
+}
+
+function changeDirectorySearch(delay = 0) {
+  const { value } = $("#directorySearchInput");
+  $("#directorySearchClear").classList.toggle("hidden", !value);
+  const query = value.trim();
+  if (query === state.directoryQuery || state.viewMode !== "directory") return;
+  state.directoryQuery = query;
+  loadDirectoryEntries(false, delay);
 }
 
 function sortLabel(sortBy) {
@@ -1073,6 +1115,7 @@ function prepareDirectoryTarget() {
 function createDirectoryStatus() {
   const status = document.createElement("div");
   status.className = "directory-list-status";
+  if (state.directoryQuery) status.setAttribute("role", "status");
   if (state.directoryError) {
     status.classList.add("error-text");
     status.textContent = `加载失败：${state.directoryError}`;
@@ -1085,7 +1128,7 @@ function createDirectoryStatus() {
   } else if (state.directoryLoading && !state.directoryEntries.length) {
     status.textContent = "正在加载文件列表…";
   } else if (!state.directoryEntries.length) {
-    status.textContent = "此文件夹为空";
+    status.textContent = state.directoryQuery ? "没有匹配的文件或文件夹" : "此文件夹为空";
   } else if (state.directoryLoading) {
     status.textContent = `正在加载更多… 已显示 ${state.directoryEntries.length} / ${state.directoryTotal}`;
   } else if (state.directoryHasMore) {
@@ -1302,7 +1345,7 @@ function renderDirectoryList() {
   updateContentControls();
 }
 
-async function loadDirectoryEntries(append = false) {
+async function loadDirectoryEntries(append = false, delay = 0) {
   if (append && state.directoryLoading) return;
   if (!append) {
     stopDirectoryLoading();
@@ -1321,10 +1364,14 @@ async function loadDirectoryEntries(append = false) {
   const pathId = state.selectedDirectory;
   const sortBy = state.directorySortBy;
   const sortOrder = state.directorySortOrder;
+  const searchTerm = state.directoryQuery;
   const offset = append ? state.directoryOffset : 0;
-  state.directoryController = new AbortController();
+  const controller = new AbortController();
+  state.directoryController = controller;
   if (state.viewMode === "directory") renderDirectoryList();
   try {
+    if (delay) await new Promise((resolve) => setTimeout(resolve, delay));
+    if (controller.signal.aborted) return;
     const query = new URLSearchParams({
       path_id: pathId,
       offset: String(offset),
@@ -1333,9 +1380,18 @@ async function loadDirectoryEntries(append = false) {
       sort_by: sortBy,
       sort_order: sortOrder,
     });
-    const data = await api(`/api/tree?${query}`, { signal: state.directoryController.signal });
+    if (searchTerm) query.set("query", searchTerm);
+    const data = await api(`/api/tree?${query}`, { signal: controller.signal });
     if (requestId !== state.directoryRequest || pathId !== state.selectedDirectory
-      || sortBy !== state.directorySortBy || sortOrder !== state.directorySortOrder) return;
+      || sortBy !== state.directorySortBy || sortOrder !== state.directorySortOrder
+      || searchTerm !== state.directoryQuery) return;
+    const breadcrumbs = data.breadcrumbs;
+    if (breadcrumbs.length !== state.directoryBreadcrumbs.length || breadcrumbs.some((crumb, index) =>
+      crumb.id !== state.directoryBreadcrumbs[index].id || crumb.name !== state.directoryBreadcrumbs[index].name)) {
+      state.directoryBreadcrumbs = breadcrumbs;
+      renderDirectoryBreadcrumbs();
+      if (state.viewMode === "directory") $("#previewTitle").textContent = directoryDisplayName(pathId);
+    }
     state.directoryEntries = append ? state.directoryEntries.concat(data.entries) : data.entries;
     state.directoryOffset = data.next_offset;
     state.directoryHasMore = data.has_more;
@@ -1370,7 +1426,10 @@ async function selectDirectory(id) {
   stopDirectoryLoading();
   state.selected = null;
   state.previewEntry = null;
-  state.previewNavigating = false;
+  if (id !== state.selectedDirectory) {
+    resetDirectorySearch();
+    state.directoryBreadcrumbs = [];
+  }
   state.selectedDirectory = id;
   state.viewMode = "directory";
   state.directoryReturnScrollTop = 0;
@@ -1378,6 +1437,7 @@ async function selectDirectory(id) {
   state.directoryReturnFocusId = "";
   $("#downloadButton").disabled = true;
   $("#previewTitle").textContent = directoryDisplayName(id);
+  renderDirectoryBreadcrumbs();
   updateContentControls();
   renderTree();
   closeDrawerOnMobile();
@@ -1442,12 +1502,27 @@ async function refreshTreePreservingExpansion() {
     return;
   }
 
+  const selectedDirectory = state.selectedDirectory;
+  let selectedDirectoryMissing = false;
+  if (selectedDirectory && !refreshed.has(selectedDirectory)) {
+    // The selected path can be beyond the sidebar's loaded pages.
+    try {
+      const params = new URLSearchParams({ path_id: selectedDirectory, directories_only: "true", limit: "1" });
+      await api(`/api/tree?${params}`);
+    } catch (error) {
+      selectedDirectoryMissing = error.status === 404 || error.status === 400;
+      if (!selectedDirectoryMissing) {
+        toast(`文件列表刷新失败：${error.message}`);
+        return;
+      }
+    }
+    if (state.locking || !state.status?.unlocked || state.treeNodes !== previousNodes) return;
+  }
   const viewState = captureTreeViewState();
-  const selectedDirectoryMissing = Boolean(state.selectedDirectory && !refreshed.has(state.selectedDirectory));
   state.treeNodes = refreshed;
   renderTree();
   restoreTreeViewState(viewState);
-  if (selectedDirectoryMissing) {
+  if (selectedDirectoryMissing && selectedDirectory === state.selectedDirectory) {
     toast("此前选择的文件夹已不存在，已返回根目录。");
     await selectDirectory("");
   } else if (state.viewMode === "empty") {
@@ -1458,10 +1533,11 @@ async function refreshTreePreservingExpansion() {
     const requestId = state.previewRequest;
     try {
       const response = await fetch(contentUrl(state.previewEntry), { method: "HEAD", credentials: "same-origin" });
-      if (!response.ok && requestId === state.previewRequest) {
+      if (requestId !== state.previewRequest) return;
+      if (!response.ok) {
         toast("此前选择的文件已不存在或已发生变化。");
         await selectDirectory(state.selectedDirectory);
-      }
+      } else if (!state.previewNeighborController) loadPreviewNeighbors();
     } catch (_) {
       if (requestId !== state.previewRequest) return;
       toast("无法确认当前预览文件状态，文件列表已刷新。");
@@ -1488,6 +1564,7 @@ async function previewFile(entry) {
   updateContentControls();
   if (fromList) $("#previewCloseButton").focus({ preventScroll: true });
   renderTree();
+  loadPreviewNeighbors();
   if (!entry.encrypted) {
     previewMessage("此文件尚未加密或加密未成功，完成重新扫描前不能预览或下载。", "!", "preview-warning");
     return;
@@ -1515,7 +1592,6 @@ function closeFilePreview() {
   clearActivePreview();
   state.selected = null;
   state.previewEntry = null;
-  state.previewNavigating = false;
   state.viewMode = "directory";
   $("#downloadButton").disabled = true;
   $("#previewTitle").textContent = directoryDisplayName(state.selectedDirectory);
@@ -1529,34 +1605,38 @@ function closeFilePreview() {
   }
 }
 
-async function navigatePreview(direction) {
-  if (state.viewMode !== "file" || !state.previewEntry || state.previewNavigating || state.locking) return;
-  const requestId = state.previewRequest;
-  const currentId = state.previewEntry.id;
-  const findTarget = () => {
-    const files = directoryFiles();
-    const index = files.findIndex((entry) => entry.id === currentId);
-    return index < 0 ? null : files[index + direction] || null;
-  };
-  let target = findTarget();
-  if (!target && direction > 0 && state.directoryHasMore) {
-    state.previewNavigating = true;
-    updatePreviewNavigationControls();
-    while (!target && state.directoryHasMore) {
-      const previousOffset = state.directoryOffset;
-      await loadDirectoryEntries(true);
-      if (requestId !== state.previewRequest) return;
-      if (state.directoryError) break;
-      if (state.directoryOffset === previousOffset) break;
-      target = findTarget();
+async function loadPreviewNeighbors() {
+  const controller = new AbortController();
+  state.previewNeighborController = controller;
+  updatePreviewNavigationControls();
+  const params = new URLSearchParams({
+    file_id: state.previewEntry.id,
+    path_id: state.selectedDirectory,
+    sort_by: state.directorySortBy,
+    sort_order: state.directorySortOrder,
+  });
+  try {
+    const neighbors = await api(`/api/tree/neighbors?${params}`, { signal: controller.signal });
+    if (state.previewNeighborController === controller) state.previewNeighbors = neighbors;
+  } catch (error) {
+    if (state.previewNeighborController === controller && error.name !== "AbortError") {
+      state.previewNeighbors = null;
+      toast(`无法加载相邻文件：${error.message}`);
     }
-    state.previewNavigating = false;
-    updatePreviewNavigationControls();
-    if (!target && state.directoryError) {
-      toast(`无法加载下一个文件：${state.directoryError}`);
-      return;
+  } finally {
+    if (state.previewNeighborController === controller) {
+      state.previewNeighborController = null;
+      updatePreviewNavigationControls();
     }
   }
+}
+
+async function navigatePreview(direction) {
+  if (state.viewMode !== "file" || !state.previewEntry || state.previewNeighborController || state.locking) return;
+  const requestId = state.previewRequest;
+  if (!state.previewNeighbors) await loadPreviewNeighbors();
+  if (requestId !== state.previewRequest || state.locking) return;
+  const target = state.previewNeighbors?.[direction < 0 ? "previous" : "next"];
   if (target) await previewFile(target);
 }
 
@@ -1567,10 +1647,11 @@ function resetWorkspace() {
   stopDirectoryLoading();
   state.selected = null;
   state.previewEntry = null;
-  state.previewNavigating = false;
   state.selectedDirectory = "";
   state.treeNodes = new Map();
   state.directoryEntries = [];
+  state.directoryBreadcrumbs = [];
+  resetDirectorySearch();
   state.directoryOffset = 0;
   state.directoryHasMore = false;
   state.directoryTotal = 0;
@@ -1763,6 +1844,24 @@ $("#shutdownButton").addEventListener("click", async () => {
 $("#downloadButton").addEventListener("click", () => { if (state.selected) window.location.href = `/api/download/${encodeURIComponent(state.selected.id)}`; });
 $("#listViewButton").addEventListener("click", () => setDirectoryLayout("list"));
 $("#gridViewButton").addEventListener("click", () => setDirectoryLayout("grid"));
+$("#directoryUpButton").addEventListener("click", () => {
+  const parent = state.directoryBreadcrumbs.at(-2);
+  if (parent) selectDirectory(parent.id);
+});
+$("#directorySearch").addEventListener("submit", (event) => {
+  event.preventDefault();
+  changeDirectorySearch();
+});
+$("#directorySearchInput").addEventListener("input", (event) => {
+  if (!event.isComposing) changeDirectorySearch(180);
+});
+$("#directorySearchInput").addEventListener("compositionend", () => changeDirectorySearch(180));
+$("#directorySearchClear").addEventListener("click", () => {
+  const input = $("#directorySearchInput");
+  input.value = "";
+  input.focus();
+  changeDirectorySearch();
+});
 $("#directorySortField").addEventListener("change", (event) => changeDirectorySort(event.target.value, state.directorySortOrder));
 $("#directorySortDirection").addEventListener("change", (event) => changeDirectorySort(state.directorySortBy, event.target.value));
 $("#previewCloseButton").addEventListener("click", closeFilePreview);
@@ -1816,12 +1915,24 @@ $("#drawerButton").addEventListener("click", openDrawer);
 $("#drawerCloseButton").addEventListener("click", closeDrawer);
 $("#drawerScrim").addEventListener("click", closeDrawer);
 document.addEventListener("keydown", (event) => {
-  if (event.key !== "Escape") return;
   if (event.repeat) return;
-  if (previewIsFullscreen() || state.fullscreenTransition) exitPreviewFullscreen();
-  else if (!$("#modalBackdrop").classList.contains("hidden")) closeSettings();
-  else if (state.drawerOpen) closeDrawer();
-  else closeFilePreview();
+  const settingsOpen = !$("#modalBackdrop").classList.contains("hidden");
+  if (event.key === "Escape") {
+    if (previewIsFullscreen() || state.fullscreenTransition) exitPreviewFullscreen();
+    else if (settingsOpen) closeSettings();
+    else if (state.drawerOpen) closeDrawer();
+    else closeFilePreview();
+    return;
+  }
+  if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
+  if (state.viewMode !== "file" || state.locking || settingsOpen || state.drawerOpen || event.defaultPrevented
+    || event.isComposing || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+  const target = event.target;
+  if (target.closest?.("input, select, textarea, audio, video, iframe, .media-toolbar, .video-controls")
+    || target.isContentEditable) return;
+  if (target !== document.body && !$("#previewPanel").contains(target)) return;
+  event.preventDefault();
+  navigatePreview(event.key === "ArrowUp" ? -1 : 1);
 });
 
 const systemTheme = matchMedia("(prefers-color-scheme: light)");

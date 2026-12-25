@@ -16,6 +16,7 @@ from cryptobox.index import VaultIndex
 from cryptobox.scanner import StatusTracker, scan_and_encrypt
 from cryptobox.service import RuntimeState
 from cryptobox.settings import load_last_root, load_settings, save_last_root
+from cryptobox.util import path_to_id
 from cryptobox.vault import VaultManager
 import cryptobox.api as api_module
 import cryptobox
@@ -87,6 +88,9 @@ def test_static_ui_integrates_workspace_actions_into_header_and_settings(tmp_pat
             "directoryViewSwitcher",
             "listViewButton",
             "gridViewButton",
+            "directorySearchInput",
+            "directoryUpButton",
+            "directoryBreadcrumbs",
             "previewCloseButton",
             "previewPreviousButton",
             "previewNextButton",
@@ -96,7 +100,6 @@ def test_static_ui_integrates_workspace_actions_into_header_and_settings(tmp_pat
     assert "function renderDirectoryGrid()" in script
     assert "function closeFilePreview()" in script
     assert "async function navigatePreview(direction)" in script
-    assert 'directoryEntries.filter((entry) => entry.kind === "file")' in script
     assert 'if (state.viewMode === "directory") renderDirectoryList();' in script
     assert 'id="operationProgress" role="progressbar"' in html
 
@@ -373,6 +376,56 @@ def test_tree_rejects_invalid_sort_parameters(tmp_path: Path) -> None:
         client.get("/?token=tree-sort-token")
         assert client.get("/api/tree?sort_by=owner").status_code == 422
         assert client.get("/api/tree?sort_order=sideways").status_code == 422
+
+
+def test_directory_search_and_neighbors_use_different_file_sets(tmp_path: Path) -> None:
+    parent = tmp_path / "照片"
+    directory = parent / "资料"
+    directory.mkdir(parents=True)
+    (directory / "MATCH-folder").mkdir()
+    (directory / "MATCH-folder" / "MATCH-nested.txt").write_text("nested")
+    (directory / "match-last.txt").write_text("last")
+    (directory / "between.txt").write_text("between")
+    (parent / "MATCH-outside.txt").write_text("outside")
+    for index in range(51):
+        (directory / f"z-{index:02d}.txt").write_text("filler")
+    runtime = prepared_file_runtime(tmp_path, "照片/资料/a-match.txt", b"match")
+    app = create_app(runtime, "tree-search-token")
+    path_id = path_to_id(Path("照片") / "资料")
+    file_id = path_to_id(Path("照片") / "资料" / "match-last.txt")
+
+    with TestClient(app) as client:
+        client.get("/?token=tree-search-token")
+        params = {"path_id": path_id, "query": "  MaTcH  ", "limit": 2}
+        first = client.get("/api/tree", params=params).json()
+        assert first["breadcrumbs"] == [
+            {"id": "", "name": "根目录"},
+            {"id": path_to_id(Path("照片")), "name": "照片"},
+            {"id": path_id, "name": "资料"},
+        ]
+        assert first["total_entries"] == 3
+        assert first["has_more"] is True
+        assert [entry["name"] for entry in first["entries"]] == ["MATCH-folder", "a-match.txt"]
+        last = client.get("/api/tree", params={**params, "offset": first["next_offset"]}).json()
+        assert [entry["id"] for entry in last["entries"]] == [file_id]
+        assert last["has_more"] is False
+
+        after_first_page = client.get("/api/tree", params={"path_id": path_id, "query": "z-50"}).json()
+        assert [entry["name"] for entry in after_first_page["entries"]] == ["z-50.txt"]
+
+        neighbors = client.get("/api/tree/neighbors", params={
+            "path_id": path_id, "file_id": file_id, "sort_order": "desc"
+        }).json()
+        assert neighbors["previous"]["name"] == "z-00.txt"
+        assert neighbors["next"]["name"] == "between.txt"
+        boundary = client.get("/api/tree/neighbors", params={
+            "path_id": path_id, "file_id": first["entries"][1]["id"]
+        }).json()
+        assert boundary["previous"] is None
+        assert boundary["next"]["name"] == "between.txt"
+        assert client.get("/api/tree/neighbors", params={
+            "path_id": path_to_id(Path("照片")), "file_id": file_id
+        }).status_code == 404
 
 
 def test_tree_uses_full_path_stat_to_match_encrypted_index_on_windows(

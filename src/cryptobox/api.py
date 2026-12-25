@@ -9,6 +9,7 @@ import secrets
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated, Literal
+from unicodedata import normalize
 from urllib.parse import quote
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response
@@ -44,6 +45,8 @@ from .web_security import (
 
 _RANGE = re.compile(r"^bytes=(\d*)-(\d*)$")
 LOGGER = logging.getLogger(__name__)
+DirectorySort = Literal["name", "modified", "type", "size"]
+SortOrder = Literal["asc", "desc"]
 
 
 class InitRequest(BaseModel):
@@ -462,15 +465,14 @@ def create_app(
         set_session_cookie(response)
         return {"changed": True}
 
-    @app.get("/api/tree", dependencies=[Depends(require_session)])
-    async def tree(
-        path_id: str = "",
-        offset: int = Query(default=0, ge=0),
-        limit: int = Query(default=500, ge=1, le=1000),
-        directories_only: bool = False,
-        sort_by: Literal["name", "modified", "type", "size"] = "name",
-        sort_order: Literal["asc", "desc"] = "asc",
-    ) -> dict[str, object]:
+    def sorted_directory_entries(
+        path_id: str,
+        sort_by: DirectorySort,
+        sort_order: SortOrder,
+        *,
+        kind: Literal["directory", "file"] | None = None,
+        query: str = "",
+    ) -> tuple[Path, list[dict[str, object]]]:
         unlocked()
         relative = id_to_relative(path_id)
         directory = safe_join(runtime.root, relative)
@@ -483,24 +485,28 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         assert runtime.index is not None
         executable = current_executable()
+        search_term = normalize("NFC", query.strip()).casefold()
         with children:
             for child in children:
                 path = Path(child.path)
                 if is_internal_path(runtime.root, path, executable) or child.is_symlink():
                     continue
+                name = display_name(path)
+                if search_term and search_term not in normalize("NFC", name).casefold():
+                    continue
                 child_relative = path.relative_to(runtime.root)
                 item: dict[str, object] | None = None
-                if child.is_dir(follow_symlinks=False):
+                if kind != "file" and child.is_dir(follow_symlinks=False):
                     stat_result = path.stat(follow_symlinks=False)
                     item = {
                         "id": path_to_id(child_relative),
-                        "name": display_name(path),
+                        "name": name,
                         "kind": "directory",
                         "size": None,
                         "modified": stat_result.st_mtime,
                         "file_type": "folder",
                     }
-                elif not directories_only and child.is_file(follow_symlinks=False):
+                elif kind != "directory" and child.is_file(follow_symlinks=False):
                     # DirEntry.stat() can report zero or otherwise unreliable
                     # device/inode values on Windows.  The scanner records the
                     # full Path.stat() identity in the authenticated index, so
@@ -510,7 +516,7 @@ def create_app(
                     cached = runtime.index.get_if_unchanged(child_relative, stat_result)
                     item = {
                         "id": path_to_id(child_relative),
-                        "name": display_name(path),
+                        "name": name,
                         "kind": "file",
                         "size": cached.plain_size if cached is not None else stat_result.st_size,
                         "modified": stat_result.st_mtime,
@@ -540,17 +546,55 @@ def create_app(
         files = [item for item in all_entries if item["kind"] == "file"]
         directories.sort(key=entry_sort_key, reverse=reverse)
         files.sort(key=entry_sort_key, reverse=reverse)
-        sorted_entries = directories + files
+        return relative, directories + files
+
+    @app.get("/api/tree", dependencies=[Depends(require_session)])
+    async def tree(
+        path_id: str = "",
+        offset: int = Query(default=0, ge=0),
+        limit: int = Query(default=500, ge=1, le=1000),
+        directories_only: bool = False,
+        sort_by: DirectorySort = "name",
+        sort_order: SortOrder = "asc",
+        query: str = "",
+    ) -> dict[str, object]:
+        relative, sorted_entries = sorted_directory_entries(
+            path_id, sort_by, sort_order, kind="directory" if directories_only else None, query=query
+        )
         total_entries = len(sorted_entries)
         entries = sorted_entries[offset : offset + limit]
         next_offset = min(total_entries, offset + len(entries))
+        breadcrumbs = [{"id": "", "name": "根目录"}]
+        if relative.parts:
+            breadcrumbs.extend(
+                {"id": path_to_id(part), "name": display_name(part)}
+                for part in (*reversed(relative.parents), relative)
+                if part.parts
+            )
         return {
             "path_id": path_id,
+            "breadcrumbs": breadcrumbs,
             "entries": entries,
             "next_offset": next_offset,
             "has_more": next_offset < total_entries,
             "total_entries": total_entries,
         }
+
+    @app.get("/api/tree/neighbors", dependencies=[Depends(require_session)])
+    async def tree_neighbors(
+        file_id: str,
+        path_id: str = "",
+        sort_by: DirectorySort = "name",
+        sort_order: SortOrder = "asc",
+    ) -> dict[str, object]:
+        _, files = sorted_directory_entries(path_id, sort_by, sort_order, kind="file")
+        for index, entry in enumerate(files):
+            if entry["id"] == file_id:
+                return {
+                    "previous": files[index - 1] if index > 0 else None,
+                    "next": files[index + 1] if index + 1 < len(files) else None,
+                }
+        raise HTTPException(status_code=404, detail="File not found in directory")
 
     def resolve_file(path_id: str) -> tuple[Path, object]:
         if not runtime.session:

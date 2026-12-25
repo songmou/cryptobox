@@ -73,7 +73,19 @@
             <div id="operationErrors" class="operation-errors"></div>
           </div>
           <section class="preview-panel" id="previewPanel" aria-labelledby="previewTitle">
+            <nav class="directory-navigation hidden" id="directoryNavigation" aria-label="目录路径">
+              <button class="secondary directory-up" id="directoryUpButton" type="button" disabled>
+                <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 15V5m-4 4 4-4 4 4"/></svg>
+                返回上一级
+              </button>
+              <ol class="directory-breadcrumbs" id="directoryBreadcrumbs"></ol>
+            </nav>
             <div class="content-view-toolbar hidden" id="contentViewToolbar">
+              <form class="directory-search hidden" id="directorySearch" role="search" aria-label="当前目录">
+                <svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="8.5" cy="8.5" r="4.5"/><path d="m12 12 4 4"/></svg>
+                <input id="directorySearchInput" type="search" placeholder="搜索当前目录" aria-label="搜索当前目录中的文件和文件夹" autocomplete="off">
+                <button class="directory-search-clear hidden" id="directorySearchClear" type="button" aria-label="清空搜索" title="清空搜索">×</button>
+              </form>
               <div class="directory-sort hidden" id="directorySortControls" role="group" aria-label="文件排序">
                 <select id="directorySortField" aria-label="排序字段">
                   <option value="name">名称</option>
@@ -95,13 +107,17 @@
                 </button>
               </div>
               <button class="secondary preview-close-button hidden" id="previewCloseButton" type="button">返回列表</button>
-              <div class="preview-navigation hidden" id="previewNavigation" role="group" aria-label="切换预览文件">
-                <button class="secondary" id="previewPreviousButton" type="button">上一项</button>
-                <button class="secondary" id="previewNextButton" type="button">下一项</button>
-              </div>
               <button class="secondary hidden" id="previewFullscreenButton" type="button">全屏</button>
             </div>
-            <div class="preview empty" id="preview"><div class="empty-state"><span>◇</span><p>从左侧选择文件夹以浏览文件</p></div></div>
+            <div class="preview-stage">
+              <button class="secondary preview-navigation-button" id="previewPreviousButton" type="button" aria-label="上一个文件" aria-keyshortcuts="ArrowUp" title="上一个文件 (↑)" disabled>
+                <svg viewBox="0 0 20 20" aria-hidden="true"><path d="m12 5-5 5 5 5"/></svg>
+              </button>
+              <div class="preview empty" id="preview"><div class="empty-state"><span>◇</span><p>从左侧选择文件夹以浏览文件</p></div></div>
+              <button class="secondary preview-navigation-button" id="previewNextButton" type="button" aria-label="下一个文件" aria-keyshortcuts="ArrowDown" title="下一个文件 (↓)" disabled>
+                <svg viewBox="0 0 20 20" aria-hidden="true"><path d="m8 5 5 5-5 5"/></svg>
+              </button>
+            </div>
             <div id="previewToast" class="toast hidden" role="status"></div>
           </section>
         </section>
