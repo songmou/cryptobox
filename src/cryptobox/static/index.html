@@ -5,6 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
     <title>Cryptobox</title>
     <link rel="stylesheet" href="/static/app.css">
+    <link rel="stylesheet" href="/static/drive.css">
   </head>
   <body>
     <div class="ambient ambient-one"></div>
@@ -13,10 +14,12 @@
       <header class="topbar">
         <div class="brand"><span class="brand-mark">C</span><span>Cryptobox</span></div>
         <div class="preview-heading header-preview workspace-header-control hidden">
-          <button id="drawerButton" class="secondary mobile-only" type="button" aria-label="打开目录列表" aria-controls="sidebar" aria-expanded="false">目录</button>
+          <button id="drawerButton" class="secondary mobile-only" type="button" aria-label="打开目录列表" aria-controls="sidebar" aria-expanded="false" title="目录">☰</button>
           <div><span class="eyebrow">PREVIEW</span><h2 id="previewTitle">选择文件</h2></div>
         </div>
         <div class="header-file-actions workspace-header-control hidden">
+          <button id="transferButton" class="secondary">传输</button>
+          <button id="trashButton" class="secondary">回收站</button>
           <button id="downloadButton" class="secondary" disabled>下载</button>
           <button id="exportFolderButton" class="secondary">导出目录</button>
         </div>
@@ -42,6 +45,7 @@
             <div class="inline-field"><input id="rootPath" type="text" spellcheck="false"><button id="applyRoot" type="button" class="secondary">应用</button></div>
           </label>
           <div class="summary" id="rootSummary"><span>文件 —</span><span>容量 —</span></div>
+          <output id="verifiedRoot"></output>
           <label>设置密码<input id="initPassword" type="password" autocomplete="off" required></label>
           <label>再次输入<input id="initConfirmation" type="password" autocomplete="off" required></label>
           <div class="warning">忘记密码将无法恢复。加密前请确保重要文件已有独立备份。</div>
@@ -62,6 +66,7 @@
             </div>
           </div>
           <div class="root-label" id="rootLabel"></div>
+          <div class="root-label mobile-only" id="mobileState"></div>
           <div class="tree-help">点击箭头展开 · 点击名称选中目录</div>
           <div class="file-tree" id="fileTree" role="tree" aria-label="保险库文件夹目录"></div>
         </aside>
@@ -73,6 +78,14 @@
             <div id="operationErrors" class="operation-errors"></div>
           </div>
           <section class="preview-panel" id="previewPanel" aria-labelledby="previewTitle">
+            <div id="driveActions" class="hidden">
+              <button id="uploadButton" class="primary">＋ 上传</button>
+              <input id="uploadFiles" type="file" multiple hidden>
+              <button id="newFolder" class="secondary">新建文件夹</button>
+              <button id="selectFiles" class="secondary">多选</button>
+              <button id="allFiles" class="secondary hidden">全选已加载</button>
+              <button id="batchActions" class="primary hidden">操作</button>
+            </div>
             <nav class="directory-navigation hidden" id="directoryNavigation" aria-label="目录路径">
               <button class="secondary directory-up" id="directoryUpButton" type="button" disabled>
                 <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 15V5m-4 4 4-4 4 4"/></svg>
@@ -160,6 +173,11 @@
       <div id="toast" class="toast hidden" role="status"></div>
       <footer class="app-footer"><span id="autoLockCountdown" class="footer-countdown hidden" role="status"></span><span id="footerDivider" class="hidden">·</span><span id="appVersion">Cryptobox</span><span>·</span><a href="/static/THIRD_PARTY_NOTICES.txt" target="_blank" rel="noopener">第三方许可</a></footer>
     </main>
+    <dialog id="driveDialog" aria-labelledby="driveTitle">
+      <div class="dialog-head"><h2 id="driveTitle"></h2><button class="icon-button" id="driveClose" aria-label="关闭">×</button></div>
+      <div id="driveBody"></div><div id="driveError" class="error hidden" role="alert"></div>
+    </dialog>
     <script src="/static/app.js" defer></script>
+    <script src="/static/drive.js" defer></script>
   </body>
 </html>

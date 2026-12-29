@@ -243,6 +243,7 @@ function updateContentControls() {
   $("#directorySearch").classList.toggle("hidden", !directoryMode);
   $("#directoryViewSwitcher").classList.toggle("hidden", !directoryMode);
   $("#directorySortControls").classList.toggle("hidden", !directoryMode);
+  $("#driveActions").classList.toggle("hidden", !directoryMode);
   $("#previewCloseButton").classList.toggle("hidden", !fileMode);
   document.body.classList.toggle("file-preview-open", fileMode);
   $("#directorySortField").value = state.directorySortBy;
@@ -685,8 +686,11 @@ async function showSandboxPreview(entry, kind, requestId, errorPrefix = "无法�
 
 async function api(url, options = {}) {
   const headers = { ...(options.headers || {}) };
+  if (state.status?.workspace && options.method && options.method !== "GET") {
+    headers["X-Cryptobox-Workspace"] = state.status.workspace;
+  }
   if (state.csrf && options.method && options.method !== "GET") headers["X-Cryptobox-CSRF"] = state.csrf;
-  if (options.body && typeof options.body !== "string") { headers["Content-Type"] = "application/json"; options.body = JSON.stringify(options.body); }
+  if (options.body && !(options.body instanceof Blob) && typeof options.body !== "string") { headers["Content-Type"] = "application/json"; options.body = JSON.stringify(options.body); }
   const response = await fetch(url, { credentials: "same-origin", ...options, headers });
   if (!response.ok) {
     let message = `${response.status} ${response.statusText}`;
@@ -721,6 +725,7 @@ function setStatusPill(label, kind = "") {
   const node = $("#vaultState");
   node.className = `status-pill ${kind}`;
   node.querySelector("span").textContent = label;
+  $("#mobileState").textContent = label;
 }
 
 function resolvedTheme() {
@@ -744,17 +749,22 @@ async function loadSettings() {
     $("#autoLockMinutes").value = settings.auto_lock_minutes;
     const radio = document.querySelector(`input[name="theme"][value="${settings.theme}"]`);
     if (radio) radio.checked = true;
-  } catch (_) { applyTheme(); }
+  } catch (_) { applyTheme(); return false; }
+  return true;
 }
 
 async function refreshStatus() {
   try {
     const wasUnlocked = Boolean(state.status?.unlocked);
     const info = await api("/api/status");
+    if (state.status?.workspace && info.workspace !== state.status.workspace) {
+      resetWorkspace();
+      await loadSettings();
+    }
     state.status = info;
     state.csrf = info.csrf;
     syncAutoLockDeadline(info.auto_lock_remaining_seconds);
-    $("#rootPath").value = info.root;
+    if (info.initialized) $("#rootPath").value = info.root;
     $("#rootLabel").textContent = info.root;
     $("#settingsRoot").textContent = info.root;
     if (state.locking) return info;
@@ -765,7 +775,7 @@ async function refreshStatus() {
     renderOperation(info.operation);
     return info;
   } catch (error) {
-    if (error.status === 401) return refreshAccess();
+    if (error.status === 401) { state.lockReason = "登录已失效，请重新解锁。"; return refreshAccess(); }
     showError(error.message);
     setStatusPill("访问链接无效", "error");
   }
@@ -776,7 +786,7 @@ async function refreshAccess() {
     const info = await api("/api/auth/status");
     state.auth = info;
     state.csrf = info.csrf;
-    if (info.authenticated) return refreshStatus();
+    if (info.authenticated) { await loadSettings(); return refreshStatus(); }
     state.status = { initialized: info.initialized, unlocked: false, operation: { phase: "locked" } };
     resetWorkspace();
     if (!info.initialized && info.setup_authorized) showInit();
@@ -845,7 +855,7 @@ function showUnlock() {
   $("#initForm").classList.add("hidden");
   $("#unlockForm").classList.remove("hidden");
   $("#accessTitle").textContent = "解锁你的文件";
-  $("#accessDescription").textContent = "密码只用于本机解锁，不会保存到磁盘。";
+  $("#accessDescription").textContent = "输入密码以解锁当前保险箱。";
   const notice = $("#lockNotice");
   if (state.lockReason) { notice.textContent = state.lockReason; notice.classList.remove("hidden"); state.lockReason = ""; }
   else notice.classList.add("hidden");
@@ -865,15 +875,31 @@ function showWorkspace(info) {
     state.operationFinishedAt = finishedAt;
     refreshTreePreservingExpansion();
   }
-  if (!state.poll) state.poll = setInterval(refreshStatus, 1000);
+  if (!state.poll) { state.poll = setInterval(refreshStatus, 1000); window.drive?.syncJobs().catch(err => toast(err.message)); }
   updateAutoLockCountdown();
 }
 
+let confirmedRoot = null;
+function invalidateRoot() {
+  confirmedRoot = null;
+  $("#verifiedRoot").textContent = "请先应用目录并核对路径";
+  $("#initForm [type=submit]").disabled = true;
+  $("#rootSummary").textContent = "等待确认";
+}
+$("#rootPath").addEventListener("input", invalidateRoot);
+
 async function loadPreview() {
+  invalidateRoot();
+  $("#rootPath").disabled = true;
   try {
     const summary = await api("/api/init/preview");
+    confirmedRoot = summary;
+    $("#rootPath").value = summary.root;
+    $("#verifiedRoot").textContent = "将加密此目录及其子目录：" + summary.root;
+    $("#initForm [type=submit]").disabled = false;
     $("#rootSummary").innerHTML = `<span>文件 ${summary.files.toLocaleString()}</span><span>容量 ${formatBytes(summary.bytes)}</span>`;
   } catch (error) { showError(error.message); }
+  finally { $("#rootPath").disabled = false; }
 }
 
 function renderOperation(operation) {
@@ -911,7 +937,9 @@ async function fetchTreeNode(nodes, id = "", append = false) {
   try {
     const offset = append ? node.nextOffset : 0;
     const data = await api(`/api/tree?path_id=${encodeURIComponent(id)}&offset=${offset}&limit=500&directories_only=true&sort_by=name&sort_order=asc`);
-    node.entries = append ? node.entries.concat(data.entries) : data.entries;
+    node.entries = append
+      ? [...new Map([...node.entries, ...data.entries].map(item => [item.id, item])).values()]
+      : data.entries;
     node.nextOffset = data.next_offset;
     node.hasMore = data.has_more;
     node.loaded = true;
@@ -1085,6 +1113,7 @@ function changeDirectorySearch(delay = 0) {
   $("#directorySearchClear").classList.toggle("hidden", !value);
   const query = value.trim();
   if (query === state.directoryQuery || state.viewMode !== "directory") return;
+  window.drive?.clearSelection();
   state.directoryQuery = query;
   loadDirectoryEntries(false, delay);
 }
@@ -1140,12 +1169,15 @@ function createDirectoryStatus() {
 }
 
 function finishDirectoryRender(target, shell) {
+  const mounted = target.firstElementChild === shell;
+  shell.querySelector(".directory-list-status")?.remove();
+  shell.querySelector(".directory-list-sentinel")?.remove();
   shell.appendChild(createDirectoryStatus());
   const sentinel = document.createElement("div");
   sentinel.className = "directory-list-sentinel";
   sentinel.setAttribute("aria-hidden", "true");
   shell.appendChild(sentinel);
-  target.replaceChildren(shell);
+  if (!mounted) target.replaceChildren(shell);
 
   if (state.directoryHasMore && !state.directoryLoading && !state.directoryError) {
     state.directoryObserver = new IntersectionObserver((entries, observer) => {
@@ -1157,14 +1189,14 @@ function finishDirectoryRender(target, shell) {
   }
 }
 
-function renderDirectoryTable() {
+function renderDirectoryTable(start = 0) {
   const target = prepareDirectoryTarget();
 
-  const shell = document.createElement("section");
+  const shell = start ? target.firstElementChild : document.createElement("section");
   shell.className = "directory-list-shell";
   shell.setAttribute("aria-label", `${directoryDisplayName(state.selectedDirectory)}的内容`);
 
-  const table = document.createElement("div");
+  const table = start ? shell.querySelector(".directory-list") : document.createElement("div");
   table.className = "directory-list";
   table.setAttribute("role", "table");
   const header = document.createElement("div");
@@ -1183,9 +1215,9 @@ function renderDirectoryTable() {
     cell.appendChild(button);
     header.appendChild(cell);
   }
-  table.appendChild(header);
+  if (!start) table.appendChild(header);
 
-  for (const entry of state.directoryEntries) {
+  for (const entry of state.directoryEntries.slice(start)) {
     const row = document.createElement("div");
     row.className = `directory-list-row${entry.kind === "file" && !entry.encrypted ? " unencrypted" : ""}`;
     row.setAttribute("role", "row");
@@ -1197,14 +1229,15 @@ function renderDirectoryTable() {
       <div role="cell">${escapeHtml(formatModified(entry.modified))}</div>
       <div role="cell">${escapeHtml(formatFileType(entry))}</div>
       <div role="cell">${entry.kind === "file" ? escapeHtml(formatBytes(entry.size)) : "—"}</div>`;
-    const open = () => openDirectoryEntry(entry);
+    window.drive.decorate(row, entry);
+    const open = () => window.drive.open(entry);
     row.addEventListener("click", open);
     row.addEventListener("keydown", (event) => {
-      if (event.key === "Enter" || event.key === " ") { event.preventDefault(); open(); }
+      if (event.target === row && (event.key === "Enter" || event.key === " ")) { event.preventDefault(); open(); }
     });
     table.appendChild(row);
   }
-  shell.appendChild(table);
+  if (!start) shell.appendChild(table);
   finishDirectoryRender(target, shell);
 }
 
@@ -1279,16 +1312,16 @@ function installThumbnail(container, entry) {
   });
 }
 
-function renderDirectoryGrid() {
-  const target = prepareDirectoryTarget();
-  const shell = document.createElement("section");
+function renderDirectoryGrid(start = 0) {
+  const target = start ? $("#preview") : prepareDirectoryTarget();
+  const shell = start ? target.firstElementChild : document.createElement("section");
   shell.className = "directory-grid-shell";
   shell.setAttribute("aria-label", `${directoryDisplayName(state.selectedDirectory)}的内容`);
-  const grid = document.createElement("div");
+  const grid = start ? shell.querySelector(".directory-grid") : document.createElement("div");
   grid.className = "directory-grid";
   grid.setAttribute("role", "list");
 
-  for (const entry of state.directoryEntries) {
+  for (const entry of state.directoryEntries.slice(start)) {
     const item = document.createElement("div");
     item.className = "directory-grid-item";
     item.setAttribute("role", "listitem");
@@ -1314,12 +1347,15 @@ function renderDirectoryGrid() {
       status.textContent = "未加密";
       card.appendChild(status);
     }
-    card.addEventListener("click", () => openDirectoryEntry(entry));
+    card.addEventListener("click", () => window.drive.open(entry));
+    window.drive.decorate(item, entry);
     item.appendChild(card);
     grid.appendChild(item);
+    if (start && thumb._loadThumbnail) state.directoryThumbnailObserver.observe(thumb);
   }
-  shell.appendChild(grid);
+  if (!start) shell.appendChild(grid);
   finishDirectoryRender(target, shell);
+  if (start) return;
 
   state.directoryThumbnailObserver = new IntersectionObserver((entries) => {
     for (const observed of entries) {
@@ -1333,11 +1369,11 @@ function renderDirectoryGrid() {
   }
 }
 
-function renderDirectoryList() {
+function renderDirectoryList(start = 0) {
   const target = $("#preview");
   const activeItem = target.contains(document.activeElement) ? document.activeElement.dataset.id : null;
-  if (state.directoryLayout === "grid") renderDirectoryGrid();
-  else renderDirectoryTable();
+  if (state.directoryLayout === "grid") renderDirectoryGrid(start);
+  else renderDirectoryTable(start);
   if (activeItem) {
     const item = [...target.querySelectorAll("[data-id]")].find((candidate) => candidate.dataset.id === activeItem);
     item?.focus({ preventScroll: true });
@@ -1345,9 +1381,10 @@ function renderDirectoryList() {
   updateContentControls();
 }
 
-async function loadDirectoryEntries(append = false, delay = 0) {
+async function loadDirectoryEntries(append = false, delay = 0, limit = 50) {
   if (append && state.directoryLoading) return;
   if (!append) {
+    state.directoryDirty = false;
     stopDirectoryLoading();
     state.directoryEntries = [];
     state.directoryOffset = 0;
@@ -1368,14 +1405,14 @@ async function loadDirectoryEntries(append = false, delay = 0) {
   const offset = append ? state.directoryOffset : 0;
   const controller = new AbortController();
   state.directoryController = controller;
-  if (state.viewMode === "directory") renderDirectoryList();
+  if (!append && state.viewMode === "directory") renderDirectoryList();
   try {
     if (delay) await new Promise((resolve) => setTimeout(resolve, delay));
     if (controller.signal.aborted) return;
     const query = new URLSearchParams({
       path_id: pathId,
       offset: String(offset),
-      limit: "50",
+      limit: String(limit),
       directories_only: "false",
       sort_by: sortBy,
       sort_order: sortOrder,
@@ -1403,8 +1440,10 @@ async function loadDirectoryEntries(append = false, delay = 0) {
     if (requestId === state.directoryRequest) {
       state.directoryLoading = false;
       state.directoryController = null;
-      if (state.viewMode === "directory") renderDirectoryList();
-      else updatePreviewNavigationControls();
+      if (state.viewMode === "directory") {
+        if (append && offset && $("#preview [data-id]")) renderDirectoryList(offset);
+        else renderDirectoryList();
+      } else updatePreviewNavigationControls();
     }
   }
 }
@@ -1426,7 +1465,9 @@ async function selectDirectory(id) {
   stopDirectoryLoading();
   state.selected = null;
   state.previewEntry = null;
+  if (history.state?.preview) history.replaceState(null, "");
   if (id !== state.selectedDirectory) {
+    window.drive?.clearSelection();
     resetDirectorySearch();
     state.directoryBreadcrumbs = [];
   }
@@ -1528,8 +1569,9 @@ async function refreshTreePreservingExpansion() {
   } else if (state.viewMode === "empty") {
     await selectDirectory(state.selectedDirectory);
   } else if (state.viewMode === "directory") {
-    await loadDirectoryEntries(false);
+    await refreshVisibleDirectory();
   } else if (state.previewEntry) {
+    state.directoryDirty = true;
     const requestId = state.previewRequest;
     try {
       const response = await fetch(contentUrl(state.previewEntry), { method: "HEAD", credentials: "same-origin" });
@@ -1562,7 +1604,10 @@ async function previewFile(entry) {
   $("#preview").classList.remove("empty", "directory-mode");
   $("#preview").scrollTo(0, 0);
   updateContentControls();
-  if (fromList) $("#previewCloseButton").focus({ preventScroll: true });
+  if (fromList) {
+    history.pushState({ preview: true }, "");
+    $("#previewCloseButton").focus({ preventScroll: true });
+  }
   renderTree();
   loadPreviewNeighbors();
   if (!entry.encrypted) {
@@ -1586,8 +1631,28 @@ async function previewFile(entry) {
   }
 }
 
-function closeFilePreview() {
+window.addEventListener("popstate", () => {
   if (state.viewMode !== "file") return;
+  if (previewIsFullscreen()) {
+    exitPreviewFullscreen();
+    history.pushState({ preview: true }, "");
+  } else closeFilePreview(true);
+});
+
+async function refreshVisibleDirectory() {
+  const count = state.directoryEntries.length;
+  const scroll = $("#preview").scrollTop;
+  const version = state.directoryRequest;
+  const dir = state.selectedDirectory;
+  await loadDirectoryEntries(false, 0, Math.max(50, Math.min(count, 1000)));
+  if (state.viewMode === "directory" && version + 1 === state.directoryRequest && dir === state.selectedDirectory) {
+    $("#preview").scrollTop = scroll;
+  }
+}
+
+function closeFilePreview(fromHistory = false) {
+  if (state.viewMode !== "file") return;
+  if (fromHistory !== true && history.state?.preview) history.back();
   const fullscreenExit = exitPreviewFullscreen();
   clearActivePreview();
   state.selected = null;
@@ -1597,6 +1662,12 @@ function closeFilePreview() {
   $("#previewTitle").textContent = directoryDisplayName(state.selectedDirectory);
   renderDirectoryList();
   restoreDirectoryReturnState();
+  if (state.directoryDirty) {
+    state.directoryDirty = false;
+    refreshVisibleDirectory().then(() => {
+      if (state.viewMode === "directory") restoreDirectoryReturnState();
+    });
+  }
   if (fullscreenExit) {
     const requestId = state.previewRequest;
     fullscreenExit.then(() => {
@@ -1611,6 +1682,7 @@ async function loadPreviewNeighbors() {
   updatePreviewNavigationControls();
   const params = new URLSearchParams({
     file_id: state.previewEntry.id,
+    query: state.directoryQuery,
     path_id: state.selectedDirectory,
     sort_by: state.directorySortBy,
     sort_order: state.directorySortOrder,
@@ -1641,6 +1713,9 @@ async function navigatePreview(direction) {
 }
 
 function resetWorkspace() {
+  window.drive?.reset();
+  $("#toast").classList.add("hidden");
+  state.directoryDirty = false;
   exitPreviewFullscreen();
   clearActivePreview();
   clearDirectoryThumbnails();
@@ -1774,7 +1849,9 @@ function closeDrawer() {
 
 function closeDrawerOnMobile() { if (MOBILE_LAYOUT.matches) closeDrawer(); }
 
-function openSettings() {
+async function openSettings() {
+  if (!state.status?.unlocked || state.locking) return;
+  if (!await loadSettings()) return toast("设置读取失败，请重试");
   if (!state.status?.unlocked || state.locking) return;
   $("#settingsError").classList.add("hidden");
   $("#settingsRoot").textContent = state.status?.root || state.settings.root || "";
@@ -1791,9 +1868,9 @@ function closeSettings() {
 }
 
 async function switchRoot() {
-  const path = prompt("输入要打开的保险库绝对路径", state.status?.root || "");
+  const path = prompt("当前目录：" + state.status.root + "\n输入运行服务的电脑上的绝对路径", state.status?.root || "");
   if (!path || path === state.status?.root) return;
-  clearActivePreview();
+  if (!confirm("将锁定当前保险箱并切换到：" + path)) return;
   try {
     await api("/api/root", { method: "PUT", body: { path } });
     resetWorkspace();
@@ -1816,16 +1893,19 @@ $("#initForm").addEventListener("submit", async (event) => {
   event.preventDefault();
   $("#accessError").classList.add("hidden");
   try {
-    await api("/api/init", { method: "POST", body: { password: $("#initPassword").value, password_confirmation: $("#initConfirmation").value } });
+    if (!confirmedRoot || $("#rootPath").value !== confirmedRoot.root) return invalidateRoot();
+    $("#initForm [type=submit]").disabled = true;
+    await api("/api/init", { method: "POST", body: { confirmation: confirmedRoot.confirmation, password: $("#initPassword").value, password_confirmation: $("#initConfirmation").value } });
     $("#initPassword").value = $("#initConfirmation").value = "";
     await refreshAccess();
   } catch (error) {
     if (/already initialized/i.test(error.message)) await refreshAccess();
-    else showError(error.message);
+    else { showError(error.message); if (error.status === 409) invalidateRoot(); else $("#initForm [type=submit]").disabled = false; }
   }
 });
 
 $("#applyRoot").addEventListener("click", async () => {
+  invalidateRoot();
   try { await api("/api/root", { method: "PUT", body: { path: $("#rootPath").value } }); await refreshAccess(); }
   catch (error) { showError(error.message); }
 });
@@ -1875,15 +1955,7 @@ $("#exportFolderButton").addEventListener("click", async () => {
     window.location.href = result.url;
   } catch (error) { toast(error.message); }
 });
-$("#passwordButton").addEventListener("click", async () => {
-  closeSettings();
-  const first = prompt("输入新密码");
-  if (!first) return;
-  const second = prompt("再次输入新密码");
-  if (first !== second) { toast("两次输入的密码不一致"); return; }
-  try { await api("/api/password", { method: "POST", body: { new_password: first, confirmation: second } }); toast("密码已修改"); }
-  catch (error) { toast(error.message); }
-});
+$("#passwordButton").addEventListener("click", () => { closeSettings(); window.drive.password(); });
 
 $("#settingsButton").addEventListener("click", openSettings);
 $("#settingsCloseButton").addEventListener("click", closeSettings);
@@ -1917,6 +1989,7 @@ $("#drawerScrim").addEventListener("click", closeDrawer);
 document.addEventListener("keydown", (event) => {
   if (event.repeat) return;
   const settingsOpen = !$("#modalBackdrop").classList.contains("hidden");
+  if ($("#driveDialog").open) return;
   if (event.key === "Escape") {
     if (previewIsFullscreen() || state.fullscreenTransition) exitPreviewFullscreen();
     else if (settingsOpen) closeSettings();
@@ -1953,5 +2026,5 @@ async function loadVersion() {
 
 applyTheme("system");
 updateDirectoryLayoutControls();
-refreshAccess().then(loadSettings);
+refreshAccess();
 loadVersion();

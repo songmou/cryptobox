@@ -2,6 +2,7 @@
   "name": "cryptobox-preview-assets",
   "private": true,
   "scripts": {
+    "test:browser": "node scripts/test-browser.cjs",
     "build:preview": "node scripts/build-preview.mjs"
   },
   "dependencies": {
@@ -14,6 +15,7 @@
     "xlsx": "https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz"
   },
   "devDependencies": {
-    "esbuild": "0.28.2"
+    "esbuild": "0.28.2",
+    "playwright": "^1.58.2"
   }
 }

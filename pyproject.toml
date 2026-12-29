@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "cryptobox-local"
-version = "0.2.8"
+version = "0.3.0"
 description = "Encrypted-file browser with secure local and HTTPS remote access"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -39,4 +39,5 @@ cryptobox = ["static/*"]
 
 [tool.pytest.ini_options]
 addopts = "-q"
+pythonpath = ["src"]
 testpaths = ["tests"]

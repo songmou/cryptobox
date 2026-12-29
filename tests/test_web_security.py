@@ -199,7 +199,8 @@ def test_external_initialization_needs_one_time_setup_link(tmp_path: Path) -> No
         initialized = client.post(
             "/api/init",
             headers={"Origin": PUBLIC_ORIGIN, "X-Cryptobox-CSRF": auth["csrf"]},
-            json={"password": "x", "password_confirmation": "x"},
+            json={"password": "x", "password_confirmation": "x",
+                  "confirmation": client.get("/api/init/preview").json()["confirmation"]},
         )
         assert initialized.status_code == 200
         assert client.get("/api/status").status_code == 200

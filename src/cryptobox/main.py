@@ -160,6 +160,7 @@ async def run(args: argparse.Namespace) -> None:
     if not args.no_open:
         threading.Timer(0.8, lambda: webbrowser.open(url)).start()
 
+    sys.stdout.flush()
     server_task = asyncio.create_task(server.serve())
     shutdown_task = asyncio.create_task(runtime.shutdown_event.wait())
     try:

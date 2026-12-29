@@ -22,6 +22,7 @@ from .constants import (
     KDF_LENGTH,
     KDF_MEMORY_KIB,
     META_FILE,
+    TEMP_PREFIX,
 )
 from .errors import InvalidPassword, InvalidVault
 from .util import _atomic_replace, b64d, b64e, fsync_directory
@@ -129,6 +130,10 @@ class VaultManager:
             return self._recovery_candidate
         self._discovery_done = True
         stack = [self.root]
+        for name in ("trash", "uploads"):
+            extra = self.control_dir / name
+            if extra.is_dir() and not extra.is_symlink():
+                stack.append(extra)
         while stack:
             directory = stack.pop()
             try:
@@ -138,7 +143,7 @@ class VaultManager:
             with entries:
                 for entry in entries:
                     path = Path(entry.path)
-                    if path == self.control_dir or entry.is_symlink():
+                    if path == self.control_dir or entry.is_symlink() or path.name.startswith(TEMP_PREFIX):
                         continue
                     try:
                         if entry.is_dir(follow_symlinks=False):
@@ -198,6 +203,10 @@ class VaultManager:
 
         paths: list[Path] = []
         stack = [self.root]
+        for name in ("trash", "uploads"):
+            extra = self.control_dir / name
+            if extra.is_dir() and not extra.is_symlink():
+                stack.append(extra)
         while stack:
             directory = stack.pop()
             try:
@@ -207,7 +216,7 @@ class VaultManager:
             with entries:
                 for entry in entries:
                     path = Path(entry.path)
-                    if path == self.control_dir or entry.is_symlink():
+                    if path == self.control_dir or entry.is_symlink() or path.name.startswith(TEMP_PREFIX):
                         continue
                     if entry.is_dir(follow_symlinks=False):
                         stack.append(path)
@@ -290,7 +299,11 @@ class VaultManager:
         new_session = VaultSession(self.root, session.vault_id, new_master_key, new_kdf)
         try:
             self._rewrap_all(paths, session, new_session)
-            self._write_direct_meta(session.vault_id, new_master_key, new_kdf)
+            try:
+                self._write_direct_meta(session.vault_id, new_master_key, new_kdf)
+            except Exception:
+                self._rewrap_all(paths, new_session, session)
+                raise
         except Exception:
             new_session.close()
             raise

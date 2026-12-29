@@ -6,6 +6,7 @@ import logging
 import os
 import re
 import secrets
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated, Literal
@@ -18,6 +19,8 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from .archive import stream_zip
+from .management import management_routes
+from .file_ops import revision
 from . import __version__
 from .crypto import iter_decrypted, read_header_path
 from .errors import CryptoboxError, InvalidPassword, UnsafePath
@@ -50,6 +53,7 @@ SortOrder = Literal["asc", "desc"]
 
 
 class InitRequest(BaseModel):
+    confirmation: str = ""
     password: str
     password_confirmation: str
 
@@ -99,12 +103,20 @@ def create_app(
     limiter = LoginRateLimiter()
     password_check = asyncio.Lock()
     bootstrap_used = False
-    export_tickets: dict[str, list[tuple[Path, str]]] = {}
+    root_lock = asyncio.Lock()
+    root_generation = secrets.token_hex(16)
+    export_tickets: dict[str, list[tuple[Path, str, str]]] = {}
     session_cookie = "__Host-cryptobox_session" if security.secure_cookies else "cryptobox_session"
     csrf_cookie = "__Host-cryptobox_csrf" if security.secure_cookies else "cryptobox_csrf"
     setup_cookie = "__Host-cryptobox_setup" if security.secure_cookies else "cryptobox_setup"
 
+    # Only a continuation of the same listing may reuse a snapshot. Fresh listings
+    # and all mutations check the filesystem, never this cache.
+    pages: dict[tuple, tuple[float, Path, list[dict]]] = {}
+
     def revoke_session() -> None:
+        pages.clear()
+        export_tickets.clear()
         auth.revoke()
 
     runtime.on_lock = revoke_session
@@ -215,6 +227,9 @@ def create_app(
     ) -> None:
         require_session(request)
         require_public_csrf(request, x_cryptobox_csrf)
+        expected = request.headers.get("X-Cryptobox-Workspace")
+        if expected and expected != root_generation:
+            raise HTTPException(409, "保险箱已切换，请刷新后重试")
 
     def require_setup_csrf(
         request: Request,
@@ -224,7 +239,7 @@ def create_app(
         require_public_csrf(request, x_cryptobox_csrf)
 
     def unlocked() -> None:
-        if not runtime.unlocked:
+        if not runtime.unlocked or runtime.locking:
             raise HTTPException(status_code=423, detail="Vault is locked")
 
     @app.get("/", response_class=HTMLResponse)
@@ -266,6 +281,7 @@ def create_app(
         return {
             "initialized": runtime.manager.initialized,
             "unlocked": runtime.unlocked,
+            "workspace": root_generation,
             "root": str(runtime.root),
             "operation": runtime.tracker.snapshot(),
             "csrf": csrf,
@@ -316,15 +332,30 @@ def create_app(
     async def init_preview() -> dict[str, object]:
         if runtime.manager.initialized:
             raise HTTPException(status_code=409, detail="Vault is already initialized")
-        summary = await asyncio.to_thread(preview_root, runtime.root)
-        return {"root": str(runtime.root), **summary}
+        async with root_lock:
+            summary = await asyncio.to_thread(preview_root, runtime.root)
+            return {"root": str(runtime.root), "confirmation": root_confirmation(summary), **summary}
+
+    def root_confirmation(summary: dict) -> str:
+        st = runtime.root.stat()
+        data = (root_generation, str(runtime.root), st.st_dev, st.st_ino, summary)
+        return hashlib.sha256(repr(data).encode()).hexdigest()
 
     @app.put("/api/root", dependencies=[Depends(require_setup_csrf)])
     async def change_root(payload: RootRequest, response: Response) -> dict[str, object]:
+        nonlocal root_generation
+        async with root_lock:
+            result = await apply_root(payload, response)
+            root_generation = secrets.token_hex(16)
+            return result
+
+    async def apply_root(payload: RootRequest, response: Response) -> dict[str, object]:
         requested = Path(payload.path).expanduser()
         if not requested.is_absolute():
             raise HTTPException(status_code=400, detail="Root must be an absolute path")
         candidate = requested.resolve()
+        if ".cryptobox" in {p.casefold() for p in candidate.parts}:
+            raise HTTPException(400, "不能选择内部目录")
         if not candidate.is_dir():
             raise HTTPException(status_code=400, detail="Root must be an existing directory")
         try:
@@ -344,12 +375,19 @@ def create_app(
 
     @app.post("/api/init", dependencies=[Depends(require_setup_csrf)])
     async def initialize(payload: InitRequest, response: Response) -> dict[str, object]:
+        async with root_lock:
+            return await initialize_confirmed(payload, response)
+
+    async def initialize_confirmed(payload: InitRequest, response: Response) -> dict[str, object]:
         if runtime.manager.initialized:
             raise HTTPException(status_code=409, detail="Vault is already initialized")
         if payload.password != payload.password_confirmation:
             raise HTTPException(status_code=400, detail="Passwords do not match")
         try:
             reject_source_tree(runtime.root)
+            summary = await asyncio.to_thread(preview_root, runtime.root)
+            if payload.confirmation != root_confirmation(summary):
+                raise HTTPException(409, "目录或摘要已变化，请重新应用目录并确认")
             session = await asyncio.to_thread(runtime.manager.create, payload.password)
             runtime.attach_session(session)
             runtime.reset_auto_lock(auto_lock_timeout_seconds())
@@ -384,7 +422,7 @@ def create_app(
                 headers={"Retry-After": "1"},
             )
         try:
-            async with password_check:
+            async with password_check, root_lock:
                 retry = limiter.retry_after(remote)
                 if retry:
                     raise HTTPException(
@@ -392,7 +430,11 @@ def create_app(
                         detail="Too many login attempts",
                         headers={"Retry-After": str(retry)},
                     )
-                candidate = await asyncio.to_thread(runtime.manager.unlock, payload.password)
+                manager = runtime.manager
+                candidate = await asyncio.to_thread(manager.unlock, payload.password)
+                if runtime.locking or manager is not runtime.manager:
+                    candidate.close()
+                    raise HTTPException(409, "保险箱已切换，请重新解锁")
                 if runtime.unlocked:
                     candidate.close()
                 else:
@@ -443,12 +485,19 @@ def create_app(
     @app.post("/api/rescan", dependencies=[Depends(require_csrf)])
     async def rescan() -> dict[str, bool]:
         unlocked()
+        check_idle()
         runtime.start_scan()
         return {"accepted": True}
+
+    def check_idle() -> None:
+        if runtime.scan_lock.locked() or (runtime.active_task and not runtime.active_task.done()):
+            phase = runtime.tracker.snapshot()["phase"]
+            raise HTTPException(409, f"已有任务正在运行（{phase}），请稍后重试")
 
     @app.post("/api/verify", dependencies=[Depends(require_csrf)])
     async def verify() -> dict[str, bool]:
         unlocked()
+        check_idle()
         runtime.start_verify()
         return {"accepted": True}
 
@@ -527,6 +576,7 @@ def create_app(
                     }
                 if item is None:
                     continue
+                item["revision"] = revision(stat_result)
                 all_entries.append(item)
 
         def entry_sort_key(item: dict[str, object]) -> tuple[object, str, str]:
@@ -558,9 +608,23 @@ def create_app(
         sort_order: SortOrder = "asc",
         query: str = "",
     ) -> dict[str, object]:
-        relative, sorted_entries = sorted_directory_entries(
-            path_id, sort_by, sort_order, kind="directory" if directories_only else None, query=query
-        )
+        unlocked()
+        directory = safe_join(runtime.root, id_to_relative(path_id))
+        if not directory.is_dir():
+            raise HTTPException(404, "Directory not found")
+        key = (path_id, directories_only, sort_by, sort_order, query, directory.stat().st_mtime_ns,
+               runtime.tracker.snapshot()["finished_at"])
+        cached = pages.get(key) if offset else None
+        if cached and time.monotonic() - cached[0] < 15:
+            _, relative, sorted_entries = cached
+        else:
+            relative, sorted_entries = sorted_directory_entries(
+                path_id, sort_by, sort_order, kind="directory" if directories_only else None, query=query
+            )
+            if len(sorted_entries) > limit:
+                if len(pages) >= 3:
+                    pages.pop(next(iter(pages)))
+                pages[key] = time.monotonic(), relative, sorted_entries
         total_entries = len(sorted_entries)
         entries = sorted_entries[offset : offset + limit]
         next_offset = min(total_entries, offset + len(entries))
@@ -586,8 +650,9 @@ def create_app(
         path_id: str = "",
         sort_by: DirectorySort = "name",
         sort_order: SortOrder = "asc",
+        query: str = "",
     ) -> dict[str, object]:
-        _, files = sorted_directory_entries(path_id, sort_by, sort_order, kind="file")
+        _, files = sorted_directory_entries(path_id, sort_by, sort_order, kind="file", query=query)
         for index, entry in enumerate(files):
             if entry["id"] == file_id:
                 return {
@@ -664,23 +729,33 @@ def create_app(
         unlocked()
         assert runtime.session is not None
         selected: dict[Path, str] = {}
+        def walk_error(error: OSError) -> None:
+            raise error
         try:
             for item_id in payload.ids:
                 relative = id_to_relative(item_id)
                 path = safe_join(runtime.root, relative)
                 if path.is_dir():
-                    for source, child_relative, _ in iter_regular_files(path):
+                    for base, dirs, names in os.walk(path, onerror=walk_error):
+                        current = Path(base)
+                        dirs[:] = [d for d in dirs if not (current / d).is_symlink()
+                                   and not is_internal_path(runtime.root, current / d)]
+                        if not dirs and not names and current != runtime.root:
+                            selected[current] = current.relative_to(runtime.root).as_posix() + "/"
+                    for source, child_relative, _ in iter_regular_files(path, lambda error: walk_error(OSError(error))):
                         read_header_path(source, runtime.session)
                         selected[source] = str(relative / child_relative).replace(os.sep, "/")
                 elif path.is_file():
                     read_header_path(path, runtime.session)
                     selected[path] = str(relative).replace(os.sep, "/")
-        except CryptoboxError as exc:
+                else:
+                    raise HTTPException(409, "导出项目不存在，请刷新后重试")
+        except (OSError, CryptoboxError) as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         if not selected:
             raise HTTPException(status_code=404, detail="No encrypted files selected")
         ticket = secrets.token_urlsafe(24)
-        export_tickets[ticket] = list(selected.items())
+        export_tickets[ticket] = [(p, n, revision(p.lstat())) for p, n in selected.items()]
         return {"url": f"/api/download-zip/{ticket}"}
 
     @app.get("/api/download-zip/{ticket}", dependencies=[Depends(require_session)])
@@ -690,6 +765,8 @@ def create_app(
         if files is None:
             raise HTTPException(status_code=404, detail="Export ticket is invalid or already used")
         assert runtime.session is not None
+        if any(not p.exists() or revision(p.lstat()) != rev for p, _, rev in files):
+            raise HTTPException(409, "导出内容已改变，请重新选择")
         return StreamingResponse(
             stream_zip(files, runtime.session),
             media_type="application/zip",
@@ -705,4 +782,5 @@ def create_app(
     async def unsafe_path_handler(_: Request, exc: UnsafePath) -> JSONResponse:
         return JSONResponse({"detail": str(exc)}, status_code=400)
 
+    app.include_router(management_routes(runtime, require_session, require_csrf))
     return app

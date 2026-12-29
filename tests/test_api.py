@@ -97,10 +97,10 @@ def test_static_ui_integrates_workspace_actions_into_header_and_settings(tmp_pat
         )
     )
     assert 'const DIRECTORY_VIEW_STORAGE_KEY = "cryptobox.directory-view.v1";' in script
-    assert "function renderDirectoryGrid()" in script
-    assert "function closeFilePreview()" in script
+    assert "function renderDirectoryGrid(start = 0)" in script
+    assert "function closeFilePreview(fromHistory = false)" in script
     assert "async function navigatePreview(direction)" in script
-    assert 'if (state.viewMode === "directory") renderDirectoryList();' in script
+    assert "renderDirectoryList(offset)" in script
     assert 'id="operationProgress" role="progressbar"' in html
 
 
@@ -219,6 +219,7 @@ def test_web_initialization_requires_matching_passwords(tmp_path: Path) -> None:
             json={
                 "password": "x",
                 "password_confirmation": "x",
+                "confirmation": client.get("/api/init/preview").json()["confirmation"],
             },
         )
         assert accepted.status_code == 200

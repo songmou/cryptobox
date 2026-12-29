@@ -11,6 +11,7 @@ from watchdog.observers import Observer
 
 from .constants import CONTROL_DIR, TEMP_PREFIX
 from .index import VaultIndex
+from .errors import CryptoboxError
 from .scanner import StatusTracker, scan_and_encrypt, verify_all
 from .settings import save_last_root
 from .vault import VaultManager, VaultSession
@@ -52,6 +53,9 @@ class RuntimeState:
         self.index: VaultIndex | None = None
         self.tracker = StatusTracker()
         self.scan_lock = asyncio.Lock()
+        self.locking = False
+        self.lock_guard = asyncio.Lock()
+        self.maintenance_task: asyncio.Task | None = None
         self.change_event = asyncio.Event()
         self.observer: Observer | None = None
         self.watch_task: asyncio.Task[None] | None = None
@@ -79,6 +83,23 @@ class RuntimeState:
         self.cancel_auto_lock()
         self.session = session
         self.index = VaultIndex(session.index_path, session.derive_key(b"index"))
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self.maintenance_task = loop.create_task(self._maintain_trash(session))
+
+    async def _maintain_trash(self, session: VaultSession) -> None:
+        from .file_ops import Trash
+        while self.session is session and not self.locking:
+            try:
+                if (session.control_dir / "trash" / "policy.json").is_file():
+                    async with self.scan_lock:
+                        if self.session is session and not self.locking:
+                            await asyncio.to_thread(Trash(session).clean)
+            except Exception:
+                LOGGER.exception("Trash maintenance failed")
+            await asyncio.sleep(3600)
 
     def cancel_auto_lock(self) -> None:
         task = self.auto_lock_task
@@ -134,15 +155,32 @@ class RuntimeState:
         self.index = VaultIndex(index_path, self.session.derive_key(b"index"))
 
     async def change_password(self, new_password: str) -> None:
-        if not self.session:
-            raise RuntimeError("Vault is locked")
+        session = self.session
+        if not session or self.locking:
+            raise CryptoboxError("保险箱已锁定")
         await self.stop_watcher()
-        async with self.scan_lock:
-            await asyncio.to_thread(self.manager.change_password, self.session, new_password)
-            self._rebuild_index()
-        self.start_scan()
+        try:
+            async with self.scan_lock:
+                if self.session is not session or self.locking:
+                    raise CryptoboxError("保险箱已切换或锁定")
+                await asyncio.to_thread(self.manager.change_password, session, new_password)
+                self._rebuild_index()
+        finally:
+            if self.session is session and not self.locking:
+                self.start_scan()
 
     async def lock(self) -> None:
+        session = self.session
+        async with self.lock_guard:
+            if session is not self.session:
+                return
+            self.locking = True
+            try:
+                await self._finish_lock()
+            finally:
+                self.locking = False
+
+    async def _finish_lock(self) -> None:
         self.cancel_auto_lock()
         await self.stop_watcher()
         if self.active_task and not self.active_task.done():
@@ -156,6 +194,13 @@ class RuntimeState:
         # A scan that completed while we were waiting may have restarted the
         # watcher, so stop it again before closing the index and session.
         await self.stop_watcher()
+        async with self.scan_lock:
+            if self.maintenance_task:
+                self.maintenance_task.cancel()
+                self.maintenance_task = None
+            self._clear_session()
+
+    def _clear_session(self) -> None:
         if self.index:
             self.index.close()
         if self.session:
@@ -214,6 +259,10 @@ class RuntimeState:
             if self.change_event.is_set():
                 continue
             try:
+                if self.active_task and not self.active_task.done():
+                    await asyncio.shield(self.active_task)
+                    self.change_event.set()
+                    continue
                 task = self.start_scan()
                 await asyncio.shield(task)
             except asyncio.CancelledError:

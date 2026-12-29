@@ -28,6 +28,8 @@ jobs:
         run: python -m pytest
       - name: Build with PyInstaller
         run: python -m PyInstaller --clean --noconfirm cryptobox.spec
+      - name: Exercise the packaged application in a temporary vault
+        run: python scripts/test-package.py
       - name: Compute binary name
         id: meta
         shell: bash
@@ -42,13 +44,18 @@ jobs:
           p=Path(r'dist/${{ steps.meta.outputs.bin }}');
           p.with_name(p.name + '.sha256').write_text(hashlib.sha256(p.read_bytes()).hexdigest().lower()
           + '  ' + p.name + '\n', encoding='ascii')"
+      - name: Qualify release filenames by platform
+        shell: bash
+        run: |
+          BIN="${{ steps.meta.outputs.bin }}"
+          mkdir -p release
+          cp "dist/$BIN" "release/${RUNNER_OS}-$BIN"
+          sed "s/  $BIN$/  ${RUNNER_OS}-$BIN/" "dist/${{ steps.meta.outputs.bin }}.sha256" > "release/${RUNNER_OS}-$BIN.sha256"
       - name: Upload binary
         uses: actions/upload-artifact@v4
         with:
           name: cryptobox-${{ matrix.os }}
-          path: |
-            dist/${{ steps.meta.outputs.bin }}
-            dist/${{ steps.meta.outputs.bin }}.sha256
+          path: release/*
 
   release:
     needs: build

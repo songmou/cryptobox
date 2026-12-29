@@ -186,6 +186,16 @@ def verify_all(
 ) -> dict[str, object]:
     tracker.reset("verifying")
     items = list(iter_regular_files(root))
+    trash = session.control_dir / "trash"
+    if trash.is_dir() and not trash.is_symlink():
+        for folder in trash.iterdir():
+            data = folder / "data"
+            if folder.is_symlink() or data.is_symlink():
+                continue
+            if data.is_file():
+                items.append((data, data.relative_to(root), data.stat()))
+            elif data.is_dir():
+                items.extend(iter_regular_files(data, tracker.error))
     tracker.update(
         total_files=len(items),
         total_bytes=sum(item[2].st_size for item in items),

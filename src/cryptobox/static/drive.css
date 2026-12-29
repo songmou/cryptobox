@@ -1,0 +1,130 @@
+/* Shared file controls and mobile layout */
+body:has(#accessView:not(.hidden)) { overflow: auto; }
+#shell { overflow-x: clip; }
+#verifiedRoot { font-size: 13px; overflow-wrap: anywhere; color: var(--mint); }
+.access-card, .stack, .stack label, .inline-field, .inline-field input { min-width: 0; }
+.inline-field { grid-template-columns: minmax(0,1fr) auto; }
+#driveActions { display: flex; align-items: center; gap: 8px; padding: 12px 24px 4px; background: var(--panel-solid); }
+#driveActions button { font-size: 13px; padding: 8px 14px; min-height: 38px; }
+#selectFiles { margin-left: auto; }
+.selecting #selectFiles { margin: 0 auto 0 0; }
+body:not(.file-preview-open) #downloadButton,
+.file-preview-open :is(#transferButton,#trashButton,#exportFolderButton) { display: none; }
+.file-caption { display: flex; flex-direction: column; min-width: 0; gap: 3px; }
+.file-caption small { display: none; }
+.directory-list-row, .directory-grid-item { position: relative; }
+.directory-list-header, .directory-list-row { grid-template-columns: minmax(0,1fr) 164px 88px 100px 48px; }
+.directory-list-shell { min-width: 0; }
+.directory-list-row .item-actions, .directory-grid-item .item-actions {
+  position: absolute; right: 3px; top: 50%; transform: translateY(-50%); width: 42px; height: 42px;
+  font-size: 12px; letter-spacing: 2px; padding: 0; color: var(--muted); background: transparent;
+}
+.directory-grid-item .item-actions { top: 6px; right: 6px; transform: none; background: var(--panel); }
+.item-actions:hover, .item-actions:focus-visible { color: var(--mint); background: var(--surface-raised); }
+.file-check, .selecting .item-actions { display: none; }
+.selecting .file-check { display: block; position: absolute; right: 12px; top: calc(50% - 10px); width: 20px; height: 20px; margin: 0; padding: 0; accent-color: var(--mint); }
+.selecting .directory-grid-item .file-check { top: 12px; }
+.picked, .picked .directory-card { background: color-mix(in srgb, var(--mint) 12%, var(--panel-solid)); }
+#driveDialog {
+  width: min(470px, calc(100vw - 32px)); padding: 22px; border: 1px solid var(--line); border-radius: 20px;
+  max-height: 86dvh; color: var(--text); background: var(--panel-solid); box-shadow: var(--shadow);
+  overflow-wrap: anywhere; overscroll-behavior: contain;
+}
+#driveDialog::backdrop { background: rgb(0 0 0 / 50%); backdrop-filter: blur(5px); }
+#driveDialog .dialog-head { margin-bottom: 16px; gap: 12px; }
+#driveTitle { margin: 0; font-size: 19px; }
+#driveBody { display: grid; gap: 12px; font-size: 14px; }
+#driveBody button, #driveBody select, #driveClose { min-height: 44px; padding: 8px 12px; }
+#driveBody button { font-size: 13px; }
+#driveBody select { background: var(--surface-raised); border: 1px solid var(--line); color: var(--text); border-radius: 8px; }
+#driveBody p { margin: 0; line-height: 1.7; color: var(--text-soft); }
+#driveBody p.error { color: var(--danger); }
+#driveBody small { color: var(--muted); font-size: 12px; }
+#driveBody article { padding: 14px 0 0; border-top: 1px solid var(--line); display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; }
+#driveBody article :is(small,b,progress) { flex: 0 0 100%; width: 100%; }
+#driveBody progress { height: 8px; accent-color: var(--mint); }
+.drive-options { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 10px; }
+.folder-choices { display: grid; gap: 4px; max-height: 45dvh; overflow: auto; }
+.folder-choices button { text-align: left; }
+.trash-tools { display: flex; align-items: end; justify-content: space-between; gap: 6px; }
+.trash-tools small { align-self: center; }
+@media (max-width: 1080px) and (min-width: 901px) {
+  .workspace { grid-template-columns: 260px minmax(0, 1fr); }
+}
+@media (max-width: 900px), (max-height: 520px) and (orientation: landscape) and (pointer: coarse) {
+  .access-card { margin: 20px auto; }
+  .access-card input, #driveBody input, .directory-search input { font-size: 16px; }
+  :root { --mobile-topbar-height: 58px; }
+  body:not(.file-preview-open) .topbar.workspace-visible {
+    grid-template-columns: minmax(0,1fr) auto auto; grid-template-rows: 58px;
+    grid-template-areas: "preview files status"; gap: 0 6px;
+  }
+  body:not(.file-preview-open) .topbar.workspace-visible .brand { display: none; }
+  .topbar.workspace-visible .status-pill { display: none; }
+  .header-file-actions .secondary { background: transparent; border-color: transparent; font-size: 13px; }
+  .directory-navigation:has(#directoryUpButton:disabled) { display: none; }
+  .header-preview #drawerButton { background: var(--mint); color: var(--bg); font-weight: 700; }
+  .header-preview .preview-heading { max-width: 100%; }
+  #driveActions { border-bottom: 1px solid var(--line); }
+  #driveActions #uploadButton { min-width: 90px; }
+  #driveActions #selectFiles { color: var(--mint); }
+  .content-view-toolbar .directory-search { flex: 1 1 110px; }
+  .content-view-toolbar .directory-search input { padding-inline: 32px 27px; }
+  .content-view-toolbar .directory-search svg { left: 8px; }
+  .header-file-actions { gap: 4px; }
+  .header-file-actions button, #exportFolderButton, #downloadButton { padding: 6px 8px; }
+  #driveActions { padding: 6px 10px; gap: 6px; }
+  #driveActions button { min-height: 42px; padding: 6px 10px; }
+  .directory-list-header { display: none; }
+  .directory-list-row { display: block; }
+  .directory-list-row > div:not(.directory-name-cell), .directory-name-cell .file-status { display: none; }
+  .directory-list-row > .directory-name-cell { padding: 12px 48px 12px 12px; min-height: 64px; }
+  .directory-entry-name { font-size: 14px; color: var(--text); }
+  .file-caption small { display: block; color: var(--muted); font-size: 11px; white-space: normal; }
+  .unencrypted .file-caption small { color: var(--warning); }
+  .directory-sort { gap: 3px; }
+  .directory-sort select { padding: 4px; }
+  .content-view-toolbar { gap: 5px; justify-content: space-between; }
+  .preview-heading h2 { font-size: 14px; }
+  .preview-heading { gap: 6px; }
+  .preview-stage { position: relative; }
+  .file-preview-open .preview-navigation-button { display: none; }
+  .file-preview-open .preview { padding: 4px; }
+  .file-preview-open .media-toolbar { gap: 3px; padding: 0; }
+  .file-preview-open .media-toolbar button { padding: 3px; }
+  .file-preview-open .video-controls { padding: 4px; gap: 4px; }
+  #driveDialog { width: 100%; max-width: 100%; max-height: 90dvh; margin: auto 0 0; border-radius: 20px 20px 0 0; padding: 18px 16px calc(18px + env(safe-area-inset-bottom)); }
+  #driveBody article button { padding-inline: 9px; }
+  .file-preview-open .preview-heading h2 { max-width: 65vw; }
+}
+@media (max-width: 500px) {
+  .content-view-toolbar .directory-search { flex-basis: 100%; max-width: none; }
+  .header-preview:not(:has(#drawerButton[hidden])) .eyebrow { display: none; }
+  body:not(.file-preview-open) .header-preview h2 { font-size: 14px; max-width: 20vw; }
+  #directorySearchInput { min-height: 40px; }
+  .content-view-toolbar { padding-block: 4px; }
+  .directory-navigation { padding-block: 2px; }
+}
+@media (max-height: 520px) and (orientation: landscape) {
+  body:not(.file-preview-open) .topbar.workspace-visible { height: calc(52px + env(safe-area-inset-top)); grid-template-columns: minmax(0,1fr) auto auto; grid-template-areas: "preview files status"; grid-template-rows: 52px; }
+  body:not(.file-preview-open) .topbar.workspace-visible .brand, .topbar.workspace-visible .status-pill { display: none; }
+  :root { --mobile-topbar-height: 52px; }
+  #driveActions { padding-block: 2px; }
+  .directory-navigation { padding-block: 0; }
+  .content-view-toolbar { padding-block: 2px; }
+  .content-view-toolbar .directory-search { flex-basis: 110px; }
+  .file-preview-open .media-toolbar { display: none; }
+}
+.file-preview-open .content-view-toolbar .preview-navigation-button { display: grid; margin: 0; }
+@media (max-width: 360px) {
+  .file-preview-open .content-view-toolbar { gap: 3px; padding-inline: 6px; }
+  .file-preview-open .content-view-toolbar .secondary { padding-inline: 6px; }
+}
+@media (max-width: 360px) {
+  .header-file-actions button, #exportFolderButton { padding-inline: 5px; }
+  body:not(.file-preview-open) .header-preview h2 { font-size: 13px; }
+  .header-preview #drawerButton { padding-inline: 8px; }
+}
+@media (min-width: 901px) and (min-height: 521px) {
+  #drawerCloseButton { display: none; }
+}

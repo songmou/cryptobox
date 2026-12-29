@@ -7,6 +7,7 @@ from collections.abc import Iterator
 from pathlib import Path
 
 from .crypto import iter_decrypted
+from .file_ops import revision
 from .vault import VaultSession
 
 
@@ -36,7 +37,7 @@ class _QueueWriter:
 
 
 def stream_zip(
-    files: list[tuple[Path, str]], session: VaultSession
+    files: list[tuple[Path, str, str]], session: VaultSession
 ) -> Iterator[bytes]:
     output: queue.Queue[bytes | BaseException | None] = queue.Queue(maxsize=8)
 
@@ -46,12 +47,19 @@ def stream_zip(
             with zipfile.ZipFile(
                 writer, mode="w", compression=zipfile.ZIP_STORED, allowZip64=True
             ) as archive:
-                for source, archive_name in files:
+                for source, archive_name, expected in files:
+                    if revision(source.lstat()) != expected:
+                        raise OSError("导出时文件已变更")
+                    if archive_name.endswith("/"):
+                        archive.writestr(archive_name, b"")
+                        continue
                     info = zipfile.ZipInfo(archive_name)
                     info.compress_type = zipfile.ZIP_STORED
                     with archive.open(info, mode="w", force_zip64=True) as destination:
                         for data in iter_decrypted(source, session):
                             destination.write(data)
+                    if revision(source.lstat()) != expected:
+                        raise OSError("导出时文件已变更")
         except BaseException as exc:
             output.put(exc)
         finally:

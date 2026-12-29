@@ -360,3 +360,28 @@ def verify_file(path: Path, session: VaultSession, full: bool = False) -> Encryp
         for _ in iter_decrypted(path, session):
             pass
     return header
+
+
+def write_encrypted_stream(path: Path, session: VaultSession, size: int, blocks: Iterator[bytes]) -> None:
+    """Write a new v1 file from aligned plaintext blocks without a plaintext staging file."""
+    key = os.urandom(32)
+    file_id = uuid.uuid4().bytes
+    prefix = os.urandom(NONCE_PREFIX_SIZE)
+    chunk_size = DEFAULT_CHUNK_SIZE
+    raw = _pack_header(session, key, file_id, size, chunk_size, prefix)
+    count = math.ceil(size / chunk_size)
+    header = EncryptedHeader(session.vault_id, file_id, size, chunk_size, count, prefix,
+                             _HEADER_FIELDS.unpack_from(raw)[-1], key, raw)
+    cipher = ChaCha20Poly1305(key)
+    with path.open("xb") as output:
+        output.write(raw)
+        written = 0
+        for i, block in enumerate(blocks):
+            if i >= count or len(block) != _plain_chunk_length(header, i):
+                raise CorruptFile("上传分片长度不匹配")
+            output.write(cipher.encrypt(_nonce(header, i), block, _aad(header, i, len(block))))
+            written += len(block)
+        if written != size:
+            raise CorruptFile("上传尚未完成")
+        output.flush()
+        os.fsync(output.fileno())

@@ -19,11 +19,10 @@ VAULT="${1:-$HOME/cryptofile}"
 if [ "$#" -gt 0 ]; then shift; fi
 EXTRA_ARGS=("$@")
 
-# 选择入口：优先 dist 编译产物，其次 venv，最后 python -m
-if [ -x "dist/cryptobox" ]; then
-  CMD=(dist/cryptobox)
-elif [ -x ".venv/bin/cryptobox" ]; then
-  CMD=(.venv/bin/cryptobox)
+# 从当前源码启动，避免误用旧版打包文件或迁移前的虚拟环境入口。
+export PYTHONPATH="$project_dir/src${PYTHONPATH:+:$PYTHONPATH}"
+if [ -x ".venv/bin/python" ]; then
+  CMD=(.venv/bin/python -m cryptobox.main)
 elif command -v python3 >/dev/null 2>&1; then
   CMD=(python3 -m cryptobox.main)
 else

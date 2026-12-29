@@ -40,7 +40,16 @@ def safe_join(root: Path, relative: Path) -> Path:
     root = root.resolve()
     if str(relative) in {"", "."}:
         return root
-    candidate = root.joinpath(relative)
+    if relative.is_absolute() or relative.drive or ".." in relative.parts:
+        raise UnsafePath("无效的目录路径")
+    candidate = root
+    for part in relative.parts:
+        if (part.casefold() == CONTROL_DIR or part.startswith(TEMP_PREFIX)
+                or (os.name == "nt" and (":" in part or part.endswith((" ", "."))))):
+            raise UnsafePath("不能访问内部目录")
+        candidate /= part
+        if candidate.is_symlink() or getattr(candidate, "is_junction", lambda: False)():
+            raise UnsafePath("不支持链接文件")
     try:
         resolved_parent = candidate.parent.resolve(strict=True)
     except OSError as exc:
